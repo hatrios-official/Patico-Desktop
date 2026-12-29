@@ -1,0 +1,394 @@
+name: Patico Desktop CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  typescript:
+    name: TypeScript and Vitest
+    runs-on: windows-2025
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        shell: pwsh
+
+    env:
+      CI: "true"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.0"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Setup npm
+        run: |
+          npm.cmd install --global npm@11.21.3 --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if ((node --version) -ne "v26.15.0") {
+            throw "Unexpected Node.js version."
+          }
+
+          if ((npm.cmd --version) -ne "11.21.3") {
+            throw "Unexpected npm version."
+          }
+
+      - name: Install locked dependencies
+        run: npm.cmd ci --no-audit --no-fund
+
+      - name: TypeScript validation
+        run: |
+          $workspaces = @(
+            "@patico/characters",
+            "@patico/animation",
+            "@patico/physics",
+            "@patico/atmosphere",
+            "@patico/platform",
+            "@patico/behavior",
+            "@patico/renderer",
+            "@patico/engine",
+            "@patico/web",
+            "@patico/desktop"
+          )
+
+          foreach ($workspace in $workspaces) {
+            npm.cmd run typecheck --workspace $workspace
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          npm.cmd run test:typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          npm.cmd run test:e2e:typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build web application
+        run: npm.cmd run build --workspace "@patico/web"
+
+      - name: Build desktop frontend
+        run: npm.cmd run build --workspace "@patico/desktop"
+
+      - name: Run Vitest with coverage
+        run: |
+          New-Item -ItemType Directory -Path ci-reports -Force |
+            Out-Null
+
+          npm.cmd run test:coverage -- --reporter=default --reporter=json --outputFile.json=ci-reports/vitest.json
+
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify test and coverage results
+        run: |
+          $report = Get-Content ci-reports/vitest.json -Raw |
+            ConvertFrom-Json
+
+          if (
+            $report.numTotalTests -lt 570 -or
+            $report.numPassedTests -ne $report.numTotalTests -or
+            $report.numFailedTests -ne 0 -or
+            $report.numPendingTests -ne 0 -or
+            $report.success -ne $true
+          ) {
+            throw "Vitest regression failed."
+          }
+
+          $coverage = Get-Content coverage/coverage-summary.json -Raw |
+            ConvertFrom-Json
+
+          foreach ($metric in @("lines", "statements", "functions", "branches")) {
+            if ($coverage.total.$metric.pct -ne 100) {
+              throw "Coverage regression: $metric"
+            }
+          }
+
+      - name: Audit npm dependencies
+        run: |
+          npm.cmd audit --json |
+            Out-File ci-reports/npm-audit.json -Encoding utf8
+
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify tracked files remain unchanged
+        run: |
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git diff --cached --exit-code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload TypeScript reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: typescript-reports
+          path: |
+            ci-reports/
+            coverage/
+          if-no-files-found: warn
+          retention-days: 7
+
+  playwright:
+    name: Playwright E2E
+    runs-on: windows-2025
+    timeout-minutes: 20
+
+    defaults:
+      run:
+        shell: pwsh
+
+    env:
+      CI: "true"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.0"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Setup npm
+        run: |
+          npm.cmd install --global npm@11.21.3 --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if ((node --version) -ne "v26.15.0") {
+            throw "Unexpected Node.js version."
+          }
+
+          if ((npm.cmd --version) -ne "11.21.3") {
+            throw "Unexpected npm version."
+          }
+
+      - name: Install locked dependencies
+        run: npm.cmd ci --no-audit --no-fund
+
+      - name: Validate E2E TypeScript
+        run: npm.cmd run test:e2e:typecheck
+
+      - name: Install Playwright Chromium
+        run: npx.cmd --no-install playwright install chromium
+
+      - name: Build web application
+        run: npm.cmd run build --workspace "@patico/web"
+
+      - name: Build desktop frontend
+        run: npm.cmd run build --workspace "@patico/desktop"
+
+      - name: Run Playwright E2E
+        run: npm.cmd run test:e2e
+
+      - name: Verify E2E results
+        run: |
+          $report = Get-Content test-results/playwright-results.json -Raw |
+            ConvertFrom-Json
+
+          if (
+            $report.stats.expected -lt 124 -or
+            $report.stats.unexpected -ne 0 -or
+            $report.stats.flaky -ne 0 -or
+            $report.stats.skipped -ne 0
+          ) {
+            throw "Playwright regression failed."
+          }
+
+      - name: Verify tracked files remain unchanged
+        run: |
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git diff --cached --exit-code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Playwright reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-reports
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: warn
+          retention-days: 7
+
+  rust-windows:
+    name: Rust and Tauri Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 45
+
+    defaults:
+      run:
+        shell: pwsh
+
+    env:
+      CI: "true"
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.0"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Setup npm
+        run: |
+          npm.cmd install --global npm@11.21.3 --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if ((node --version) -ne "v26.15.0") {
+            throw "Unexpected Node.js version."
+          }
+
+          if ((npm.cmd --version) -ne "11.21.3") {
+            throw "Unexpected npm version."
+          }
+
+      - name: Install locked frontend dependencies
+        run: npm.cmd ci --no-audit --no-fund
+
+      - name: Build desktop frontend
+        run: npm.cmd run build --workspace "@patico/desktop"
+
+      - name: Setup Rust MSVC toolchain
+        run: |
+          rustup toolchain install 1.101.0-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          rustup default 1.101.0-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          rustc --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify native toolchain
+        run: |
+          if ((rustc --version) -notmatch '^rustc 1\.101\.0\s') {
+            throw "Unexpected Rust version."
+          }
+
+          $version = rustc --version --verbose
+
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if ($version -notcontains "host: x86_64-pc-windows-msvc") {
+            throw "Unexpected Rust host."
+          }
+
+      - name: Fetch locked Rust dependencies
+        working-directory: apps/desktop/src-tauri
+        run: cargo fetch --locked --target x86_64-pc-windows-msvc
+
+      - name: Check Rust formatting
+        working-directory: apps/desktop/src-tauri
+        run: cargo fmt --all -- --check
+
+      - name: Check native compilation
+        working-directory: apps/desktop/src-tauri
+        run: cargo check --locked --offline --target x86_64-pc-windows-msvc --features custom-protocol --all-targets --jobs 6
+
+      - name: Run strict Clippy
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --locked --offline --target x86_64-pc-windows-msvc --features custom-protocol --all-targets --jobs 6 -- -D warnings
+
+      - name: Run native tests
+        working-directory: apps/desktop/src-tauri
+        run: |
+          $reportDir = Join-Path $env:GITHUB_WORKSPACE "ci-reports"
+          New-Item -ItemType Directory -Path $reportDir -Force |
+            Out-Null
+
+          cargo test --locked --offline --target x86_64-pc-windows-msvc --features custom-protocol --jobs 6 --color never |
+            Tee-Object -FilePath (Join-Path $reportDir "rust-tests.log")
+
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify native test results
+        run: |
+          $content = Get-Content ci-reports/rust-tests.log -Raw
+
+          $results = [regex]::Matches(
+            $content,
+            'test result: ok\.\s+(\d+) passed;\s+(\d+) failed;\s+(\d+) ignored;\s+(\d+) measured;\s+(\d+) filtered out'
+          )
+
+          $passed = 0
+          $failed = 0
+          $ignored = 0
+          $filtered = 0
+
+          foreach ($result in $results) {
+            $passed += [int]$result.Groups[1].Value
+            $failed += [int]$result.Groups[2].Value
+            $ignored += [int]$result.Groups[3].Value
+            $filtered += [int]$result.Groups[5].Value
+          }
+
+          if (
+            $results.Count -eq 0 -or
+            $passed -lt 249 -or
+            $failed -ne 0 -or
+            $ignored -ne 0 -or
+            $filtered -ne 0
+          ) {
+            throw "Native test regression."
+          }
+
+          @{
+            passed = $passed
+            failed = $failed
+            ignored = $ignored
+            filtered = $filtered
+            target = "x86_64-pc-windows-msvc"
+          } | ConvertTo-Json |
+            Out-File ci-reports/rust-summary.json -Encoding utf8
+
+      - name: Verify tracked files remain unchanged
+        run: |
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git diff --cached --exit-code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload native test reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-windows-reports
+          path: ci-reports/
+          if-no-files-found: warn
+          retention-days: 7

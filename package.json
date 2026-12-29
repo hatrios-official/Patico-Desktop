@@ -1,0 +1,47 @@
+{
+  "name": "patico-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Autonomous pixel-art desktop companions",
+  "type": "module",
+  "license": "MIT",
+  "packageManager": "npm@11.21.3",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "engines": {
+    "node": "^22.12.0 || ^24.0.0 || >=26.0.0",
+    "npm": ">=10"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hatrios-official/Patico-Desktop.git"
+  },
+  "homepage": "https://github.com/hatrios-official/Patico-Desktop",
+  "bugs": {
+    "url": "https://github.com/hatrios-official/Patico-Desktop/issues"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "@tauri-apps/cli": "2.13.1",
+    "@types/node": "26.6.12",
+    "@vitest/coverage-v8": "5.1.2",
+    "typescript": "7.1.2",
+    "vite": "8.4.6",
+    "vitest": "5.1.2"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration",
+    "test:coverage": "vitest run --coverage",
+    "test:typecheck": "tsc --project tsconfig.tests.json --noEmit",
+    "test:e2e": "playwright test",
+    "test:e2e:list": "playwright test --list",
+    "test:e2e:headed": "playwright test --headed",
+    "test:e2e:report": "playwright show-report",
+    "test:e2e:typecheck": "tsc --project tsconfig.e2e.json --noEmit"
+  }
+}

@@ -1,0 +1,25 @@
+{
+    "extends": "./tsconfig.node.json",
+    "compilerOptions": {
+        "lib": [
+            "ES2022",
+            "DOM",
+            "DOM.Iterable"
+        ],
+        "types": [
+            "node"
+        ],
+        "noEmit": true
+    },
+    "include": [
+        "vitest.config.ts",
+        "tests/unit/**/*.ts",
+        "tests/integration/**/*.ts"
+    ],
+    "exclude": [
+        "node_modules",
+        "coverage",
+        "tests/e2e",
+        "tests/performance"
+    ]
+}

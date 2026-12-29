@@ -1,0 +1,26 @@
+{
+    "extends": "./tsconfig.node.json",
+    "compilerOptions": {
+        "lib": [
+            "ES2022",
+            "DOM",
+            "DOM.Iterable"
+        ],
+        "types": [
+            "node"
+        ],
+        "noEmit": true
+    },
+    "include": [
+        "playwright.config.ts",
+        "tests/e2e/**/*.ts"
+    ],
+    "exclude": [
+        "node_modules",
+        "playwright-report",
+        "test-results",
+        "tests/unit",
+        "tests/integration",
+        "tests/performance"
+    ]
+}

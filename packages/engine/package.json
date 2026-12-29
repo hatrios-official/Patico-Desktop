@@ -1,0 +1,26 @@
+{
+  "name": "@patico/engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Simulation lifecycle and coordination",
+  "dependencies": {
+    "@patico/characters": "0.1.0",
+    "@patico/animation": "0.1.0",
+    "@patico/behavior": "0.1.0",
+    "@patico/physics": "0.1.0",
+    "@patico/atmosphere": "0.1.0",
+    "@patico/platform": "0.1.0"
+  },
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --project tsconfig.json --noEmit"
+  }
+}
