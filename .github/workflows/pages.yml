@@ -1,0 +1,162 @@
+name: Patico Desktop Pages
+
+on:
+  workflow_run:
+    workflows: [Patico Desktop CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: patico-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build static web
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: windows-2025
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout validated commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Verify current main
+        env:
+          EXPECTED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          $Current = git rev-parse HEAD
+
+          if ($LASTEXITCODE -ne 0 -or $Current -ne $env:EXPECTED_SHA) {
+            throw "Unexpected checkout"
+          }
+
+          $Remote = git ls-remote origin refs/heads/main
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cannot verify remote main"
+          }
+
+          if (($Remote -split '\s+')[0] -ne $env:EXPECTED_SHA) {
+            throw "Validated commit is no longer current main"
+          }
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.15.0'
+
+      - name: Setup npm
+        run: |
+          npm.cmd install --global npm@11.21.3 --no-audit --no-fund
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "npm setup failed"
+          }
+
+          if ((node --version) -ne 'v26.15.0') {
+            throw "Unexpected Node version"
+          }
+
+          if ((npm.cmd --version) -ne '11.21.3') {
+            throw "Unexpected npm version"
+          }
+
+      - name: Install locked dependencies
+        run: |
+          npm.cmd ci --no-audit --no-fund
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Dependency installation failed"
+          }
+
+      - name: Validate TypeScript
+        run: |
+          npm.cmd run typecheck --workspace @patico/web
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "TypeScript validation failed"
+          }
+
+      - name: Build web
+        run: |
+          npm.cmd run build --workspace @patico/web
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Web build failed"
+          }
+
+      - name: Validate static output
+        run: |
+          $Dist = 'apps/web/dist'
+
+          if (-not (Test-Path "$Dist/index.html" -PathType Leaf)) {
+            throw "Missing index.html"
+          }
+
+          $Html = Get-Content "$Dist/index.html" -Raw
+
+          if ($Html -notmatch 'src="\./assets/') {
+            throw "Missing relative JavaScript assets"
+          }
+
+          if ($Html -notmatch 'href="\./assets/') {
+            throw "Missing relative CSS assets"
+          }
+
+          if ($Html -notmatch '<main id="app">') {
+            throw "Missing application entry point"
+          }
+
+          if ($Html -match 'src="/assets/|src="/src/') {
+            throw "Invalid asset references"
+          }
+
+          git diff --exit-code
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tracked files changed"
+          }
+
+      - name: Configure Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d
+
+      - name: Upload static application
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf
+        with:
+          path: apps/web/dist
+          retention-days: 1
+
+  deploy:
+    name: Deploy GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy application
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
