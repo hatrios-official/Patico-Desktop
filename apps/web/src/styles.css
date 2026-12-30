@@ -28,3 +28,10 @@ canvas {
     image-rendering: pixelated;
     pointer-events: none;
 }
+
+/* Keep the simulation inside the visible safe area. */
+#app {
+    inset: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+    width: auto;
+    height: auto;
+}

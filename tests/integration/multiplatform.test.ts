@@ -346,7 +346,16 @@ describe("Integration: cross-platform compatibility", () => {
             "apps/web/src/styles.css",
         ).replace(/\r\n/g, "\n").trim();
 
-        expect(desktop).toBe(web);
+        const mobileExtension = [
+            "/* Keep the simulation inside the visible safe area. */",
+            "#app {",
+            "    inset: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);",
+            "    width: auto;",
+            "    height: auto;",
+            "}",
+        ].join("\n");
+
+        expect(web).toBe(`${desktop}\n\n${mobileExtension}`);
 
         expect(desktop).toMatch(
             /background:\s*transparent/,

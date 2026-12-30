@@ -1,4 +1,5 @@
 import "./styles.css";
+import { DesktopScene } from "../../desktop/src/desktop-scene";
 
 import {
     createSimulation,
@@ -17,6 +18,8 @@ import { ViewportController } from "@patico/platform";
 import { WebPlatformAdapter } from "./platform";
 
 const MAX_FRAME_SECONDS = 0.1;
+const RENDER_INTERVAL_MS = 1000 / 30;
+let nextRenderTime: number | null = null;
 const MAX_STEPS_PER_FRAME = 6;
 
 const app = document.querySelector<HTMLElement>("#app");
@@ -34,6 +37,41 @@ surface.canvas.setAttribute("aria-hidden", "true");
 app.appendChild(surface.canvas);
 
 let snapshot = createSimulation();
+const ecosystem = new DesktopScene();
+const STORAGE_KEY = "patico.web.ecosystem.v1";
+const BACKUP_KEY = `${STORAGE_KEY}.backup`;
+let persistenceReady = false;
+let lastSave = 0;
+
+function restoreEcosystem(): void {
+    try {
+        for (const key of [STORAGE_KEY, BACKUP_KEY]) {
+            const value = localStorage.getItem(key);
+            if (value !== null && ecosystem.restoreState(value)) break;
+        }
+    } catch (error) {
+        console.warn("[Patico] Storage unavailable", error);
+    }
+    persistenceReady = true;
+}
+
+function saveEcosystem(): void {
+    if (!persistenceReady) return;
+    try {
+        const value = ecosystem.saveState();
+        if (!ecosystem.validateState(value)) return;
+        const previous = localStorage.getItem(STORAGE_KEY);
+        if (previous !== null && previous !== value && ecosystem.validateState(previous)) {
+            localStorage.setItem(BACKUP_KEY, previous);
+        } else if (previous === null || !ecosystem.validateState(previous)) {
+            const backup = localStorage.getItem(BACKUP_KEY);
+            if (backup === null || !ecosystem.validateState(backup)) localStorage.setItem(BACKUP_KEY, value);
+        }
+        if (previous !== value) localStorage.setItem(STORAGE_KEY, value);
+    } catch (error) {
+        console.warn("[Patico] Save unavailable", error);
+    }
+}
 let logicalWidth = 1;
 let logicalHeight = 1;
 
@@ -42,6 +80,19 @@ let accumulator = 0;
 let frameId: number | null = null;
 
 let running = false;
+let resizeFrame: number | null = null;
+
+function scheduleResize(): void {
+    if (document.hidden || !running) {
+        resize();
+        return;
+    }
+    if (resizeFrame !== null) return;
+    resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = null;
+        resize();
+    });
+}
 
 const viewportController = new ViewportController(metrics => {
     const plan = resizeCanvasSurface(
@@ -51,12 +102,16 @@ const viewportController = new ViewportController(metrics => {
 
     logicalWidth = plan.viewport.width;
     logicalHeight = plan.viewport.height;
+    nextRenderTime = null;
+    // Scene coordinates are logical CSS pixels; renderer owns device scaling.
+    const bounds = { x: 0, y: 0, width: Math.max(1, Math.round(logicalWidth)), height: Math.max(1, Math.round(logicalHeight)) };
+    ecosystem.configure([{ id: "web-viewport", bounds, workArea: bounds, scaleFactor: 1 }]);
 });
 
 function resize(): void {
     try {
         viewportController.update(
-            platform.getViewportMetrics()
+            { ...platform.getViewportMetrics(), width: app!.clientWidth, height: app!.clientHeight }
         );
     } catch (error) {
         if (!(error instanceof RangeError)) {
@@ -82,49 +137,7 @@ function render(): void {
 
     context.restore();
 
-    // Temporary pixel-art diagnostic.
-    // Replaced by the production sprite renderer.
-
-    const travelWidth = logicalWidth + 48;
-
-    const x = Math.floor(
-        (snapshot.elapsedSeconds * 140) %
-        travelWidth
-    ) - 24;
-
-    const y = Math.max(
-        0,
-        logicalHeight - 40
-    );
-
-    // Duck body.
-    context.fillStyle = "#e8b83f";
-    context.fillRect(x, y + 10, 18, 10);
-
-    // Head.
-    context.fillStyle = "#f5d45b";
-    context.fillRect(x + 12, y + 2, 10, 12);
-
-    // Wing.
-    context.fillStyle = "#c8962c";
-    context.fillRect(x + 3, y + 12, 10, 5);
-
-    // Beak.
-    context.fillStyle = "#dc812f";
-    context.fillRect(x + 22, y + 8, 5, 4);
-
-    // Eye.
-    context.fillStyle = "#292929";
-    context.fillRect(x + 18, y + 5, 2, 2);
-
-    // Alternating walking feet.
-    const step = Math.floor(
-        snapshot.elapsedSeconds * 12
-    ) % 2;
-
-    context.fillStyle = "#dc812f";
-    context.fillRect(x + 5 + step * 2, y + 20, 4, 3);
-    context.fillRect(x + 12 - step * 2, y + 20, 4, 3);
+    ecosystem.paint(context, true);
 }
 
 function tick(now: number): void {
@@ -153,6 +166,7 @@ function tick(now: number): void {
         steps < MAX_STEPS_PER_FRAME
     ) {
         snapshot = advanceSimulation(snapshot);
+        ecosystem.advance(logicalWidth, logicalHeight, snapshot.elapsedSeconds);
 
         accumulator -= FIXED_STEP_SECONDS;
         steps++;
@@ -165,7 +179,16 @@ function tick(now: number): void {
         accumulator %= FIXED_STEP_SECONDS;
     }
 
-    render();
+    if (snapshot.elapsedSeconds - lastSave >= 15) {
+        lastSave = snapshot.elapsedSeconds;
+        saveEcosystem();
+    }
+    if (nextRenderTime === null || now >= nextRenderTime - 0.5) {
+        render();
+        nextRenderTime = nextRenderTime === null || now - nextRenderTime >= RENDER_INTERVAL_MS
+            ? now + RENDER_INTERVAL_MS
+            : nextRenderTime + RENDER_INTERVAL_MS;
+    }
 
     frameId = requestAnimationFrame(tick);
 }
@@ -176,6 +199,7 @@ function start(): void {
     }
 
     running = true;
+    nextRenderTime = null;
     previousTime = null;
     accumulator = 0;
 
@@ -183,7 +207,13 @@ function start(): void {
 }
 
 function suspend(): void {
+    if (resizeFrame !== null) {
+        cancelAnimationFrame(resizeFrame);
+        resizeFrame = null;
+    }
+    saveEcosystem();
     running = false;
+    nextRenderTime = null;
 
     if (frameId !== null) {
         cancelAnimationFrame(frameId);
@@ -203,7 +233,7 @@ function handleVisibility(): void {
     }
 }
 
-window.addEventListener("resize", resize, {
+window.addEventListener("resize", scheduleResize, {
     passive: true
 });
 
@@ -220,6 +250,7 @@ window.addEventListener("pageshow", () => {
 });
 
 resize();
+restoreEcosystem();
 
 void platform.getScreens().then((screens) => {
     console.info(
@@ -272,7 +303,7 @@ function handleDisplayChange(): void {
     }
 
     armDisplayQuery();
-    resize();
+    scheduleResize();
 }
 
 function startDisplayEvents(): void {
@@ -281,6 +312,7 @@ function startDisplayEvents(): void {
     }
 
     displayEventsActive = true;
+    window.visualViewport?.addEventListener("resize", scheduleResize, { passive: true });
     armDisplayQuery();
 
     window.screen.orientation?.addEventListener(
@@ -295,6 +327,7 @@ function stopDisplayEvents(): void {
     }
 
     displayEventsActive = false;
+    window.visualViewport?.removeEventListener("resize", scheduleResize);
     releaseDisplayQuery();
 
     window.screen.orientation?.removeEventListener(
