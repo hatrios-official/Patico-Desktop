@@ -4,7 +4,12 @@
   "description": "Minimal local desktop capability",
   "local": true,
   "windows": [
-    "main"
+    "main",
+    "overlay-*"
   ],
-  "permissions": []
+  "permissions": [
+    "core:window:allow-inner-size",
+    "core:window:allow-scale-factor",
+    "core:window:allow-available-monitors"
+  ]
 }

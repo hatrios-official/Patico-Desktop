@@ -8,14 +8,16 @@ import {
 
 import {
     createRenderSurface,
-    clearSurface
+    clearSurface,
+    resizeCanvasSurface
 } from "@patico/renderer";
+
+import { ViewportController } from "@patico/platform";
 
 import { WebPlatformAdapter } from "./platform";
 
 const MAX_FRAME_SECONDS = 0.1;
 const MAX_STEPS_PER_FRAME = 6;
-const MAX_PIXEL_RATIO = 2;
 
 const app = document.querySelector<HTMLElement>("#app");
 
@@ -41,35 +43,33 @@ let frameId: number | null = null;
 
 let running = false;
 
+const viewportController = new ViewportController(metrics => {
+    const plan = resizeCanvasSurface(
+        surface,
+        metrics
+    );
+
+    logicalWidth = plan.viewport.width;
+    logicalHeight = plan.viewport.height;
+});
+
 function resize(): void {
-    logicalWidth = Math.max(
-        1,
-        window.innerWidth
-    );
+    try {
+        viewportController.update(
+            platform.getViewportMetrics()
+        );
+    } catch (error) {
+        if (!(error instanceof RangeError)) {
+            throw error;
+        }
 
-    logicalHeight = Math.max(
-        1,
-        window.innerHeight
-    );
-
-    const ratio = Math.min(
-        MAX_PIXEL_RATIO,
-        window.devicePixelRatio || 1
-    );
-
-    surface.canvas.width = Math.round(
-        logicalWidth * ratio
-    );
-
-    surface.canvas.height = Math.round(
-        logicalHeight * ratio
-    );
-
-    surface.context.setTransform(
-        ratio, 0, 0, ratio, 0, 0
-    );
-
-    surface.context.imageSmoothingEnabled = false;
+        // Invalid or over-budget measurements must not
+        // replace the last successfully applied viewport.
+        console.warn(
+            "[Patico Desktop] Viewport update rejected",
+            error
+        );
+    }
 }
 
 function render(): void {
@@ -229,3 +229,98 @@ void platform.getScreens().then((screens) => {
 });
 
 start();
+
+/*
+ * Dynamic display events.
+ * Preserves simulation and render surface.
+ */
+let displayQuery: MediaQueryList | null = null;
+let displayEventsActive = false;
+
+function releaseDisplayQuery(): void {
+    if (displayQuery !== null) {
+        displayQuery.removeEventListener(
+            "change",
+            handleDisplayChange
+        );
+        displayQuery = null;
+    }
+}
+
+function armDisplayQuery(): void {
+    releaseDisplayQuery();
+
+    if (!displayEventsActive) {
+        return;
+    }
+
+    const ratio = window.devicePixelRatio || 1;
+
+    displayQuery = window.matchMedia(
+        `(resolution: ${ratio}dppx)`
+    );
+
+    displayQuery.addEventListener(
+        "change",
+        handleDisplayChange
+    );
+}
+
+function handleDisplayChange(): void {
+    if (!displayEventsActive) {
+        return;
+    }
+
+    armDisplayQuery();
+    resize();
+}
+
+function startDisplayEvents(): void {
+    if (displayEventsActive) {
+        return;
+    }
+
+    displayEventsActive = true;
+    armDisplayQuery();
+
+    window.screen.orientation?.addEventListener(
+        "change",
+        handleDisplayChange
+    );
+}
+
+function stopDisplayEvents(): void {
+    if (!displayEventsActive) {
+        return;
+    }
+
+    displayEventsActive = false;
+    releaseDisplayQuery();
+
+    window.screen.orientation?.removeEventListener(
+        "change",
+        handleDisplayChange
+    );
+}
+
+window.addEventListener("pagehide", stopDisplayEvents);
+
+window.addEventListener("pageshow", () => {
+    if (!document.hidden) {
+        startDisplayEvents();
+        resize();
+    }
+});
+
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+        stopDisplayEvents();
+    } else {
+        startDisplayEvents();
+        resize();
+    }
+});
+
+if (!document.hidden) {
+    startDisplayEvents();
+}

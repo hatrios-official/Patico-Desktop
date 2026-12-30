@@ -1,3 +1,7 @@
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { invoke } from "@tauri-apps/api/core";
+import { DesktopWorld } from "./desktop-world";
+import { DesktopScene } from "./desktop-scene";
 import "./styles.css";
 
 import {
@@ -8,14 +12,26 @@ import {
 
 import {
     createRenderSurface,
-    clearSurface
+    clearSurface,
+    resizeCanvasSurface
 } from "@patico/renderer";
+
+import { ViewportController } from "@patico/platform";
+import type { ViewportMetricsInput } from "@patico/platform";
+import {
+    isNativeDesktop,
+    matchesClientViewport,
+    NativeViewportRefresh,
+    readNativeViewport
+} from "./native-geometry";
 
 import { DesktopPlatformAdapter } from "./platform";
 
 const MAX_FRAME_SECONDS = 0.1;
 const MAX_STEPS_PER_FRAME = 6;
-const MAX_PIXEL_RATIO = 2;
+const MAX_RENDER_FPS = 30;
+const RENDER_INTERVAL_MS = 1000 / MAX_RENDER_FPS;
+let nextRenderAt = 0;
 
 const app = document.querySelector<HTMLElement>("#app");
 
@@ -32,44 +48,283 @@ surface.canvas.setAttribute("aria-hidden", "true");
 app.appendChild(surface.canvas);
 
 let snapshot = createSimulation();
+const desktopScene = new DesktopScene();
+const desktopWorld = new DesktopWorld();
+const native = isNativeDesktop();
+const label = native ? getCurrentWindow().label : "main";
+const leader = label === "main";
+const channel = native ? new BroadcastChannel("patico-world-v1") : null;
+const saveKey = "patico.ecosystem.v1";
+const backupKey = saveKey + ".backup";
+let restored = false;
+let nextSave = 0;
+let nextRestoreAttempt = 0;
+
+function restoreEcosystem(): void {
+    if (restored || !native || !leader ||
+        !desktopWorld.screens.length ||
+        performance.now() < nextRestoreAttempt) return;
+
+    try {
+        const primary = localStorage.getItem(saveKey);
+
+        if (primary && desktopScene.restoreState(primary)) {
+            restored = true;
+            console.info("[Patico] Primary ecosystem restored");
+            return;
+        }
+
+        const backup = localStorage.getItem(backupKey);
+
+        if (backup && desktopScene.restoreState(backup)) {
+            restored = true;
+            console.info("[Patico] Backup ecosystem restored");
+            return;
+        }
+
+        restored = true;
+
+        if (primary !== null || backup !== null) {
+            console.warn("[Patico] No valid ecosystem snapshot");
+        }
+    } catch (error) {
+        nextRestoreAttempt = performance.now() + 5000;
+        console.warn("[Patico] Restore unavailable", error);
+    }
+}
+
+function saveEcosystem(): void {
+    if (!native || !leader || !restored) return;
+
+    try {
+        const value = desktopScene.saveState();
+
+        if (!desktopScene.validateState(value)) {
+            console.warn("[Patico] Invalid snapshot not saved");
+            return;
+        }
+
+        const old = localStorage.getItem(saveKey);
+
+        if (old === value) return;
+
+        if (old && desktopScene.validateState(old)) {
+            localStorage.setItem(backupKey, old);
+        } else {
+            const backup = localStorage.getItem(backupKey);
+
+            if (!backup || !desktopScene.validateState(backup)) {
+                localStorage.setItem(backupKey, value);
+            }
+        }
+
+        localStorage.setItem(saveKey, value);
+    } catch (error) {
+        console.warn("[Patico] Save unavailable", error);
+    }
+}
+window.addEventListener("pagehide",saveEcosystem);
+document.addEventListener("visibilitychange",()=>{if(document.hidden) saveEcosystem();});
+type WorldFrameMessage = {
+    session: string;
+    revision: number;
+    screens: typeof desktopWorld.screens;
+    frame: ReturnType<DesktopScene["frame"]>;
+};
+
+const worldSession = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+let remoteSession = "";
+let remoteRevision = -1;
+let remoteFrame: ReturnType<DesktopScene["frame"]> | undefined;
+let topologyPending = false;
+if (channel && !leader) channel.onmessage = event => {
+    const data = event.data as WorldFrameMessage;
+
+    if (!data ||
+        typeof data.session !== "string" ||
+        !Number.isSafeInteger(data.revision) ||
+        data.revision < 0 ||
+        !Array.isArray(data.screens) ||
+        !data.screens.length ||
+        !data.frame) {
+        return;
+    }
+
+    if (remoteSession === data.session && data.revision < remoteRevision) {
+        return;
+    }
+
+    if (remoteSession !== data.session || remoteRevision !== data.revision) {
+        try {
+            const changed = desktopWorld.update(data.screens);
+
+            if (changed || remoteSession !== data.session) {
+                desktopScene.configure(desktopWorld.screens);
+            }
+
+            remoteSession = data.session;
+            remoteRevision = data.revision;
+        } catch (error) {
+            console.warn("[Patico] Remote topology rejected", error);
+            return;
+        }
+    }
+
+    remoteFrame = data.frame;
+};
+let orderedScreensRevision = -1;
+let orderedScreensCache: typeof desktopWorld.screens = [];
+
+function orderedScreens() {
+    if (orderedScreensRevision !== desktopWorld.version) {
+        orderedScreensCache = Object.freeze(
+            [...desktopWorld.screens].sort(
+                (a,b) => a.bounds.x-b.bounds.x || a.bounds.y-b.bounds.y
+            )
+        );
+        orderedScreensRevision = desktopWorld.version;
+    }
+
+    return orderedScreensCache;
+}
+
+let nextWindowPoll = 0;
+let windowPollPending = false;
+function refreshWindows(now: number): void {
+    if (!native || !leader || windowPollPending || now < nextWindowPoll) return;
+    nextWindowPoll = now + 500;
+    windowPollPending = true;
+    void platform.getWindows().then(windows => {
+        if (desktopWorld.updateWindows(windows)) {
+            console.info("[Patico] Visible windows", windows.length);
+        }
+    }).catch(error => {
+        desktopWorld.updateWindows([]);
+        console.warn("[Patico] Window geometry unavailable", error);
+    }).finally(() => { windowPollPending = false; });
+}
+let nextTopology = 0;
+const OVERLAY_RECOVERY_INTERVAL_MS = 10000;
+let nextOverlayRecovery = 0;
+function refreshTopology(now: number): void {
+    if (!native || !leader || topologyPending || now < nextTopology) return;
+    nextTopology = now + 2000;
+    topologyPending = true;
+    void platform.getScreens().then(async (screens): Promise<void> => {
+        const changed = desktopWorld.update(screens);
+
+        if (changed) {
+            desktopScene.configure(desktopWorld.screens);
+            console.info(
+                "[Patico] Display topology",
+                desktopWorld.version,
+                desktopWorld.bounds,
+                desktopWorld.screens.length
+            );
+        }
+
+        if (native && (changed || performance.now() >= nextOverlayRecovery)) {
+            try {
+                await invoke("sync_overlays");
+                nextOverlayRecovery =
+                    performance.now() + OVERLAY_RECOVERY_INTERVAL_MS;
+            } catch (error) {
+                nextOverlayRecovery = 0;
+                throw error;
+            }
+        }
+    }).catch(error => console.warn("[Patico] Display topology rejected", error)).finally(() => { topologyPending = false; });
+}
 let logicalWidth = 1;
 let logicalHeight = 1;
 
 let previousTime: number | null = null;
 let accumulator = 0;
 let frameId: number | null = null;
+let frameUsesTimer = false;
+
+function scheduleFrame(): void {
+    frameUsesTimer = native && document.hidden;
+    frameId = frameUsesTimer
+        ? window.setTimeout(() => tick(performance.now()), 33)
+        : requestAnimationFrame(tick);
+}
 
 let running = false;
 
+const viewportController = new ViewportController(metrics => {
+    const plan = resizeCanvasSurface(
+        surface,
+        metrics
+    );
+
+    logicalWidth = plan.viewport.width;
+    logicalHeight = plan.viewport.height;
+    if (!native) {
+        // Preview simulation uses CSS pixels, independent of backing-store DPI.
+        const bounds = { x: 0, y: 0, width: logicalWidth, height: logicalHeight };
+        if (desktopWorld.update([{ id: "desktop-preview-viewport", bounds, workArea: bounds, scaleFactor: 1 }])) {
+            desktopScene.configure(desktopWorld.screens);
+        }
+    }
+});
+
+function applyViewport(metrics: ViewportMetricsInput): void {
+    try {
+        viewportController.update(metrics);
+    } catch (error) {
+        if (!(error instanceof RangeError)) {
+            throw error;
+        }
+
+        // Invalid or over-budget measurements must not
+        // replace the last successfully applied viewport.
+        console.warn(
+            "[Patico Desktop] Viewport update rejected",
+            error
+        );
+    }
+}
+
+const nativeRefresh = new NativeViewportRefresh(
+    readNativeViewport,
+    metrics => {
+        if (matchesClientViewport(metrics, platform.getViewportMetrics())) {
+            applyViewport(metrics);
+        }
+    },
+    error => console.warn("[Patico Desktop] Native viewport unavailable", error)
+);
+
 function resize(): void {
-    logicalWidth = Math.max(
-        1,
-        window.innerWidth
-    );
+    // The browser measurement is immediately available while IPC is pending.
+    applyViewport(platform.getViewportMetrics());
 
-    logicalHeight = Math.max(
-        1,
-        window.innerHeight
-    );
+    if (isNativeDesktop()) {
+        nativeRefresh.request();
+    }
+}
 
-    const ratio = Math.min(
-        MAX_PIXEL_RATIO,
-        window.devicePixelRatio || 1
-    );
+function updateEcosystem(): void {
+    if (!native) {
+        desktopScene.advance(logicalWidth, logicalHeight, snapshot.elapsedSeconds);
+        return;
+    }
 
-    surface.canvas.width = Math.round(
-        logicalWidth * ratio
-    );
+    if (!leader || !desktopWorld.screens.length) return;
 
-    surface.canvas.height = Math.round(
-        logicalHeight * ratio
-    );
+    restoreEcosystem();
 
-    surface.context.setTransform(
-        ratio, 0, 0, ratio, 0, 0
-    );
+    if (!restored) return;
 
-    surface.context.imageSmoothingEnabled = false;
+    desktopScene.setWindows(desktopWorld.windows);
+    desktopScene.advance(logicalWidth, logicalHeight, snapshot.elapsedSeconds);
+
+    const now = performance.now();
+    if (now >= nextSave) {
+        nextSave = now + 15000;
+        saveEcosystem();
+    }
 }
 
 function render(): void {
@@ -77,54 +332,31 @@ function render(): void {
 
     context.save();
     context.setTransform(1, 0, 0, 1, 0, 0);
-
     clearSurface(surface);
-
     context.restore();
 
-    // Temporary pixel-art diagnostic.
-    // Replaced by the production sprite renderer.
+    if (!native) {
+        desktopScene.paint(context, true);
+        return;
+    }
 
-    const travelWidth = logicalWidth + 48;
+    const screens = orderedScreens();
+    const index = leader ? 0 : Number(label.slice("overlay-".length));
+    const screen = screens[index];
+    if (!screen) return;
 
-    const x = Math.floor(
-        (snapshot.elapsedSeconds * 140) %
-        travelWidth
-    ) - 24;
-
-    const y = Math.max(
-        0,
-        logicalHeight - 40
-    );
-
-    // Duck body.
-    context.fillStyle = "#e8b83f";
-    context.fillRect(x, y + 10, 18, 10);
-
-    // Head.
-    context.fillStyle = "#f5d45b";
-    context.fillRect(x + 12, y + 2, 10, 12);
-
-    // Wing.
-    context.fillStyle = "#c8962c";
-    context.fillRect(x + 3, y + 12, 10, 5);
-
-    // Beak.
-    context.fillStyle = "#dc812f";
-    context.fillRect(x + 22, y + 8, 5, 4);
-
-    // Eye.
-    context.fillStyle = "#292929";
-    context.fillRect(x + 18, y + 5, 2, 2);
-
-    // Alternating walking feet.
-    const step = Math.floor(
-        snapshot.elapsedSeconds * 12
-    ) % 2;
-
-    context.fillStyle = "#dc812f";
-    context.fillRect(x + 5 + step * 2, y + 20, 4, 3);
-    context.fillRect(x + 12 - step * 2, y + 20, 4, 3);
+    if (leader) {
+        const frame = desktopScene.frame();
+        desktopScene.paintFrame(context, screen.id, frame, true);
+        channel?.postMessage({
+            session: worldSession,
+            revision: desktopWorld.version,
+            screens: desktopWorld.screens,
+            frame
+        } satisfies WorldFrameMessage);
+    } else if (remoteFrame) {
+        desktopScene.paintFrame(context, screen.id, remoteFrame, true);
+    }
 }
 
 function tick(now: number): void {
@@ -153,6 +385,7 @@ function tick(now: number): void {
         steps < MAX_STEPS_PER_FRAME
     ) {
         snapshot = advanceSimulation(snapshot);
+        updateEcosystem();
 
         accumulator -= FIXED_STEP_SECONDS;
         steps++;
@@ -165,28 +398,41 @@ function tick(now: number): void {
         accumulator %= FIXED_STEP_SECONDS;
     }
 
-    render();
+    refreshTopology(now);
+    refreshWindows(now);
 
-    frameId = requestAnimationFrame(tick);
+    if (now >= nextRenderAt) {
+        if (nextRenderAt === 0 || now - nextRenderAt >= RENDER_INTERVAL_MS) {
+            nextRenderAt = now + RENDER_INTERVAL_MS;
+        } else {
+            nextRenderAt += RENDER_INTERVAL_MS;
+        }
+
+        render();
+    }
+
+    scheduleFrame();
 }
 
 function start(): void {
-    if (running || document.hidden) {
+    if (running || (!native && document.hidden)) {
         return;
     }
 
     running = true;
     previousTime = null;
     accumulator = 0;
+    nextRenderAt = 0;
 
-    frameId = requestAnimationFrame(tick);
+    scheduleFrame();
 }
 
 function suspend(): void {
     running = false;
 
     if (frameId !== null) {
-        cancelAnimationFrame(frameId);
+        if (frameUsesTimer) window.clearTimeout(frameId);
+        else cancelAnimationFrame(frameId);
         frameId = null;
     }
 
@@ -195,6 +441,12 @@ function suspend(): void {
 }
 
 function handleVisibility(): void {
+    if (native) {
+        suspend();
+        if (!document.hidden) resize();
+        start();
+        return;
+    }
     if (document.hidden) {
         suspend();
     } else {
@@ -229,3 +481,98 @@ void platform.getScreens().then((screens) => {
 });
 
 start();
+
+/*
+ * Dynamic display events.
+ * Preserves simulation and render surface.
+ */
+let displayQuery: MediaQueryList | null = null;
+let displayEventsActive = false;
+
+function releaseDisplayQuery(): void {
+    if (displayQuery !== null) {
+        displayQuery.removeEventListener(
+            "change",
+            handleDisplayChange
+        );
+        displayQuery = null;
+    }
+}
+
+function armDisplayQuery(): void {
+    releaseDisplayQuery();
+
+    if (!displayEventsActive) {
+        return;
+    }
+
+    const ratio = window.devicePixelRatio || 1;
+
+    displayQuery = window.matchMedia(
+        `(resolution: ${ratio}dppx)`
+    );
+
+    displayQuery.addEventListener(
+        "change",
+        handleDisplayChange
+    );
+}
+
+function handleDisplayChange(): void {
+    if (!displayEventsActive) {
+        return;
+    }
+
+    armDisplayQuery();
+    resize();
+}
+
+function startDisplayEvents(): void {
+    if (displayEventsActive) {
+        return;
+    }
+
+    displayEventsActive = true;
+    armDisplayQuery();
+
+    window.screen.orientation?.addEventListener(
+        "change",
+        handleDisplayChange
+    );
+}
+
+function stopDisplayEvents(): void {
+    if (!displayEventsActive) {
+        return;
+    }
+
+    displayEventsActive = false;
+    releaseDisplayQuery();
+
+    window.screen.orientation?.removeEventListener(
+        "change",
+        handleDisplayChange
+    );
+}
+
+window.addEventListener("pagehide", stopDisplayEvents);
+
+window.addEventListener("pageshow", () => {
+    if (!document.hidden) {
+        startDisplayEvents();
+        resize();
+    }
+});
+
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+        stopDisplayEvents();
+    } else {
+        startDisplayEvents();
+        resize();
+    }
+});
+
+if (!document.hidden) {
+    startDisplayEvents();
+}

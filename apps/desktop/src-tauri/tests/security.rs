@@ -165,15 +165,20 @@ fn capability_is_local_and_window_scoped() {
 
     assert!(capability.contains("\"identifier\":\"desktop-main\""));
     assert!(capability.contains("\"local\":true"));
-    assert!(capability.contains("\"windows\":[\"main\"]"));
+    assert!(capability.contains("\"windows\":[\"main\",\"overlay-*\"]"));
     assert!(!capability.contains("\"remote\":"));
 }
 
 #[test]
-fn capability_grants_no_permissions() {
+fn capability_grants_only_native_geometry_read_permissions() {
     let capability = compact(CAPABILITY);
 
-    assert!(capability.contains("\"permissions\":[]"));
+    assert!(capability.contains(concat!(
+        "\"permissions\":[",
+        "\"core:window:allow-inner-size\",",
+        "\"core:window:allow-scale-factor\",",
+        "\"core:window:allow-available-monitors\"]"
+    )));
 }
 
 #[test]

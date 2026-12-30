@@ -5,9 +5,10 @@
   "type": "module",
   "description": "Pixel-art rendering and graphical resources",
   "dependencies": {
-    "@patico/characters": "0.1.0",
     "@patico/animation": "0.1.0",
-    "@patico/platform": "0.1.0"
+    "@patico/characters": "0.1.0",
+    "@patico/platform": "0.1.0",
+    "pixi.js": "8.24.0"
   },
   "types": "./src/index.ts",
   "exports": {

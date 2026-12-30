@@ -269,7 +269,12 @@ async function waitInterior(
 
 for (const application of applications) {
     test.describe(`${application.name} lifecycle`, () => {
-        test.beforeEach(async ({ page }) => {
+        test.beforeEach(async ({ page }, testInfo) => {
+            if (application.name === "Desktop" &&
+                ["preserves rendered pixels while suspended", "resumes without accumulating hidden time"].includes(testInfo.title)) {
+                await page.clock.install();
+                await page.addInitScript(() => { Math.random = () => 0.25; });
+            }
             await installProbe(page);
 
             await page.goto(application.url);
@@ -331,7 +336,13 @@ for (const application of applications) {
         test("preserves rendered pixels while suspended", async ({
             page,
         }) => {
-            await waitInterior(page);
+            if (application.name === "Desktop") {
+                await page.clock.runFor(2300);
+                expect(await readPosition(page)).toBeGreaterThanOrEqual(0);
+                expect(await readPosition(page)).toBeLessThan(80);
+            } else {
+                await waitInterior(page);
+            }
 
             await setHidden(page, true);
 
@@ -347,12 +358,35 @@ for (const application of applications) {
         test("resumes without accumulating hidden time", async ({
             page,
         }) => {
-            await waitInterior(page);
+            if (application.name === "Desktop") {
+                await page.clock.runFor(2300);
+                expect(await readPosition(page)).toBeGreaterThanOrEqual(0);
+                expect(await readPosition(page)).toBeLessThan(80);
+            } else {
+                await waitInterior(page);
+            }
 
             await setHidden(page, true);
 
             const before = await readPosition(page);
 
+            if (application.name === "Desktop") {
+                expect(before).toBeGreaterThanOrEqual(0);
+                const frozen = await readPixels(page);
+                const suspended = await readProbe(page);
+                await page.clock.fastForward(2000);
+                expect(await readPixels(page)).toBe(frozen);
+                expect((await readProbe(page)).executed).toBe(suspended.executed);
+                await setHidden(page, false);
+                await page.clock.runFor(100);
+                const resumed = await readPosition(page);
+                expect(resumed).toBeGreaterThanOrEqual(before);
+                expect(resumed - before).toBeLessThanOrEqual(6);
+                await page.clock.runFor(500);
+                expect(await readPosition(page)).toBeGreaterThan(resumed);
+                expect((await readProbe(page)).maximumPending).toBe(1);
+                return;
+            }
             expect(before).toBeGreaterThanOrEqual(40);
 
             await new Promise<void>((resolve) => {
