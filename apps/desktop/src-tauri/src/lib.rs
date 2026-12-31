@@ -1,6 +1,6 @@
+pub mod geometry;
 pub mod lifecycle;
 pub mod lifecycle_controller;
-pub mod geometry;
 pub mod resource_coordinator;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
@@ -9,28 +9,51 @@ fn reconcile(app: &tauri::AppHandle) -> tauri::Result<()> {
     let mut monitors = main.available_monitors()?;
     monitors.sort_by_key(|m| (m.position().x, m.position().y));
     for (i, monitor) in monitors.iter().enumerate() {
-        let label = if i == 0 { "main".to_owned() } else { format!("overlay-{i}") };
+        let label = if i == 0 {
+            "main".to_owned()
+        } else {
+            format!("overlay-{i}")
+        };
         let window = match app.get_webview_window(&label) {
             Some(w) => w,
             None => WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
-                .transparent(true).decorations(false).always_on_top(true).resizable(false)
-                .skip_taskbar(true).shadow(false).visible(false).focused(false).build()?,
+                .transparent(true)
+                .decorations(false)
+                .always_on_top(true)
+                .resizable(false)
+                .skip_taskbar(true)
+                .shadow(false)
+                .visible(false)
+                .focused(false)
+                .build()?,
         };
         window.set_ignore_cursor_events(true)?;
-        if window.outer_position()? != *monitor.position() { window.set_position(*monitor.position())?; }
-        if window.inner_size()? != *monitor.size() { window.set_size(*monitor.size())?; }
-        if !window.is_visible()? { window.show()?; }
+        if window.outer_position()? != *monitor.position() {
+            window.set_position(*monitor.position())?;
+        }
+        if window.inner_size()? != *monitor.size() {
+            window.set_size(*monitor.size())?;
+        }
+        if !window.is_visible()? {
+            window.show()?;
+        }
     }
     for (label, window) in app.webview_windows() {
-        if let Some(index) = label.strip_prefix("overlay-").and_then(|v| v.parse::<usize>().ok()) {
-            if index >= monitors.len() { window.destroy()?; }
+        if let Some(index) = label
+            .strip_prefix("overlay-")
+            .and_then(|v| v.parse::<usize>().ok())
+            && index >= monitors.len()
+        {
+            window.destroy()?;
         }
     }
     Ok(())
 }
 #[tauri::command]
 async fn sync_overlays(window: tauri::WebviewWindow) -> Result<(), String> {
-    if window.label() != "main" { return Err("Only main may reconcile overlays".into()); }
+    if window.label() != "main" {
+        return Err("Only main may reconcile overlays".into());
+    }
     let app = window.app_handle().clone();
     let handle = app.clone();
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -38,11 +61,14 @@ async fn sync_overlays(window: tauri::WebviewWindow) -> Result<(), String> {
     app.run_on_main_thread(move || {
         let result = reconcile(&handle).map_err(|error| error.to_string());
         let _ = sender.send(result);
-    }).map_err(|error| error.to_string())?;
+    })
+    .map_err(|error| error.to_string())?;
 
     tauri::async_runtime::spawn_blocking(move || {
         receiver.recv().map_err(|error| error.to_string())?
-    }).await.map_err(|error| error.to_string())?
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 // Read-only Win32 geometry, in desktop physical coordinates, front to back.
@@ -52,10 +78,16 @@ mod window_inventory {
     type Hwnd = *mut c_void;
     pub type Entry = (String, i32, i32, i32, i32, bool);
     #[repr(C)]
-    struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn EnumWindows(callback: unsafe extern "system" fn(Hwnd, isize) -> i32, data: isize) -> i32;
+        fn EnumWindows(callback: unsafe extern "system" fn(Hwnd, isize) -> i32, data: isize)
+        -> i32;
         fn IsWindowVisible(hwnd: Hwnd) -> i32;
         fn IsIconic(hwnd: Hwnd) -> i32;
         fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
@@ -71,37 +103,91 @@ mod window_inventory {
     unsafe extern "system" fn visit(hwnd: Hwnd, data: isize) -> i32 {
         unsafe {
             let rows = &mut *(data as *mut Vec<Entry>);
-            if rows.len() >= 512 { return 1; }
-            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || hwnd == GetShellWindow() { return 1; }
+            if rows.len() >= 512 {
+                return 1;
+            }
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || hwnd == GetShellWindow() {
+                return 1;
+            }
             let mut pid = 0;
-            if GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid == std::process::id() { return 1; }
+            if GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid == std::process::id() {
+                return 1;
+            }
             let mut name = [0u16; 128];
             let n = GetClassNameW(hwnd, name.as_mut_ptr(), 128);
-            if n > 0 && matches!(String::from_utf16_lossy(&name[..n as usize]).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW") { return 1; }
+            if n > 0
+                && matches!(
+                    String::from_utf16_lossy(&name[..n as usize]).as_str(),
+                    "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
+                )
+            {
+                return 1;
+            }
             let mut cloaked = 0u32;
-            if DwmGetWindowAttribute(hwnd, 14, (&mut cloaked as *mut u32).cast(), 4) >= 0 && cloaked != 0 { return 1; }
-            let mut rect = Rect { left: 0, top: 0, right: 0, bottom: 0 };
-            if DwmGetWindowAttribute(hwnd, 9, (&mut rect as *mut Rect).cast(), std::mem::size_of::<Rect>() as u32) < 0 && GetWindowRect(hwnd, &mut rect) == 0 { return 1; }
-            let Some(w) = rect.right.checked_sub(rect.left) else { return 1; };
-            let Some(h) = rect.bottom.checked_sub(rect.top) else { return 1; };
-            if w <= 0 || h <= 0 { return 1; }
-            rows.push((format!("{:x}:{}", hwnd as usize, pid), rect.left, rect.top, w, h, hwnd == GetForegroundWindow()));
+            if DwmGetWindowAttribute(hwnd, 14, (&mut cloaked as *mut u32).cast(), 4) >= 0
+                && cloaked != 0
+            {
+                return 1;
+            }
+            let mut rect = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if DwmGetWindowAttribute(
+                hwnd,
+                9,
+                (&mut rect as *mut Rect).cast(),
+                std::mem::size_of::<Rect>() as u32,
+            ) < 0
+                && GetWindowRect(hwnd, &mut rect) == 0
+            {
+                return 1;
+            }
+            let Some(w) = rect.right.checked_sub(rect.left) else {
+                return 1;
+            };
+            let Some(h) = rect.bottom.checked_sub(rect.top) else {
+                return 1;
+            };
+            if w <= 0 || h <= 0 {
+                return 1;
+            }
+            rows.push((
+                format!("{:x}:{}", hwnd as usize, pid),
+                rect.left,
+                rect.top,
+                w,
+                h,
+                hwnd == GetForegroundWindow(),
+            ));
             1
         }
     }
     pub fn read() -> Result<Vec<Entry>, String> {
         let mut rows = Vec::new();
-        if unsafe { EnumWindows(visit, (&mut rows as *mut Vec<Entry>) as isize) } == 0 { return Err("Window enumeration failed".into()); }
+        if unsafe { EnumWindows(visit, (&mut rows as *mut Vec<Entry>) as isize) } == 0 {
+            return Err("Window enumeration failed".into());
+        }
         Ok(rows)
     }
 }
 #[tauri::command]
-async fn read_desktop_windows(window: tauri::WebviewWindow) -> Result<Vec<(String, i32, i32, i32, i32, bool)>, String> {
-    if window.label() != "main" { return Err("Only main may enumerate windows".into()); }
+async fn read_desktop_windows(
+    window: tauri::WebviewWindow,
+) -> Result<Vec<(String, i32, i32, i32, i32, bool)>, String> {
+    if window.label() != "main" {
+        return Err("Only main may enumerate windows".into());
+    }
     #[cfg(target_os = "windows")]
-    { window_inventory::read() }
+    {
+        window_inventory::read()
+    }
     #[cfg(not(target_os = "windows"))]
-    { Ok(Vec::new()) }
+    {
+        Ok(Vec::new())
+    }
 }
 
 // Keep ordinary desktop overlays in the topmost band without taking focus.
@@ -111,39 +197,75 @@ fn start_overlay_recovery(app: tauri::AppHandle) {
     use std::{ffi::c_void, time::Duration};
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn SetWindowPos(hwnd: *mut c_void, after: *mut c_void, x: i32, y: i32,
-            cx: i32, cy: i32, flags: u32) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
     }
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_NOOWNERZORDER: u32 = 0x0200;
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(500));
-        let handle = app.clone();
-        let (done, wait) = std::sync::mpsc::sync_channel(1);
-        if app.run_on_main_thread(move || {
-            for (label, window) in handle.webview_windows() {
-                if label != "main" && !label.starts_with("overlay-") { continue; }
-                if !matches!(window.is_visible(), Ok(true)) { continue; }
-                if let Ok(hwnd) = window.hwnd() {
-                    let result = unsafe { SetWindowPos(hwnd.0 as *mut c_void,
-                        -1isize as *mut c_void, 0, 0, 0, 0,
-                        SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER) };
-                    if result == 0 { eprintln!("[Patico] Overlay recovery: {}", std::io::Error::last_os_error()); }
-                }
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let handle = app.clone();
+            let (done, wait) = std::sync::mpsc::sync_channel(1);
+            if app
+                .run_on_main_thread(move || {
+                    for (label, window) in handle.webview_windows() {
+                        if label != "main" && !label.starts_with("overlay-") {
+                            continue;
+                        }
+                        if !matches!(window.is_visible(), Ok(true)) {
+                            continue;
+                        }
+                        if let Ok(hwnd) = window.hwnd() {
+                            let result = unsafe {
+                                SetWindowPos(
+                                    hwnd.0,
+                                    -1isize as *mut c_void,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                                )
+                            };
+                            if result == 0 {
+                                eprintln!(
+                                    "[Patico] Overlay recovery: {}",
+                                    std::io::Error::last_os_error()
+                                );
+                            }
+                        }
+                    }
+                    let _ = done.send(());
+                })
+                .is_err()
+            {
+                break;
             }
-            let _ = done.send(());
-        }).is_err() { break; }
-        // Never accumulate recovery callbacks if the UI thread is blocked.
-        if wait.recv().is_err() { break; }
+            // Never accumulate recovery callbacks if the UI thread is blocked.
+            if wait.recv().is_err() {
+                break;
+            }
+        }
     });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![sync_overlays, read_desktop_windows])
+        .invoke_handler(tauri::generate_handler![
+            sync_overlays,
+            read_desktop_windows
+        ])
         .setup(|app| {
             reconcile(app.handle())?;
             #[cfg(target_os = "windows")]

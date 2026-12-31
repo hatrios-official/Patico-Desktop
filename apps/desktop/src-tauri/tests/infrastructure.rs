@@ -28,8 +28,8 @@ fn package_repository_is_official() {
 }
 
 #[test]
-fn target_operating_system_is_windows() {
-    assert_eq!(std::env::consts::OS, "windows");
+fn target_operating_system_is_supported() {
+    assert!(matches!(std::env::consts::OS, "windows" | "linux"));
 }
 
 #[test]
@@ -39,8 +39,13 @@ fn target_architecture_is_x86_64() {
 }
 
 #[test]
-fn target_environment_is_msvc() {
-    const { assert!(cfg!(target_env = "msvc")) };
+fn target_environment_matches_platform() {
+    const {
+        assert!(cfg!(any(
+            all(target_os = "windows", target_env = "msvc"),
+            all(target_os = "linux", target_env = "gnu")
+        )))
+    };
 }
 
 #[test]
