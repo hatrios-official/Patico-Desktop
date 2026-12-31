@@ -52,7 +52,12 @@ async function readPosition(
                 index < pixels.length;
                 index += 4
             ) {
-                if ((pixels[index] ?? 0) > 0) {
+                if (
+                    pixels[index - 3] === 249 &&
+                    pixels[index - 2] === 201 &&
+                    pixels[index - 1] === 78 &&
+                    pixels[index] === 255
+                ) {
                     minX = Math.min(
                         minX,
                         ((index - 3) / 4) % canvas.width,
@@ -106,6 +111,12 @@ async function assertMovement(
 
 for (const application of applications) {
     test.describe(`${application.name} network isolation`, () => {
+
+        test.beforeEach(async ({ page }) => {
+            await page.addInitScript(() => {
+                Math.random = () => 0.25;
+            });
+        });
 
         test("loads resources exclusively from the same origin", async ({
             page,

@@ -93,34 +93,74 @@ function restoreEcosystem(): void {
     }
 }
 
-function saveEcosystem(): void {
-    if (!native || !leader || !restored) return;
+type EcosystemSaveResult =
+    | "saved"
+    | "unchanged"
+    | "not-ready"
+    | "invalid"
+    | "failed";
+
+function saveEcosystem(): EcosystemSaveResult {
+    if (!native || !leader || !restored) {
+        return "not-ready";
+    }
 
     try {
         const value = desktopScene.saveState();
 
         if (!desktopScene.validateState(value)) {
             console.warn("[Patico] Invalid snapshot not saved");
-            return;
+            return "invalid";
         }
 
         const old = localStorage.getItem(saveKey);
+        const backup = localStorage.getItem(backupKey);
 
-        if (old === value) return;
+        if (old === value) {
+            if (!backup || !desktopScene.validateState(backup)) {
+                localStorage.setItem(backupKey, value);
+
+                if (localStorage.getItem(backupKey) !== value) {
+                    console.warn("[Patico] Backup verification failed");
+                    return "failed";
+                }
+            }
+
+            return "unchanged";
+        }
 
         if (old && desktopScene.validateState(old)) {
             localStorage.setItem(backupKey, old);
-        } else {
-            const backup = localStorage.getItem(backupKey);
 
-            if (!backup || !desktopScene.validateState(backup)) {
-                localStorage.setItem(backupKey, value);
+            if (localStorage.getItem(backupKey) !== old) {
+                console.warn("[Patico] Backup verification failed");
+                return "failed";
+            }
+        } else if (!backup || !desktopScene.validateState(backup)) {
+            localStorage.setItem(backupKey, value);
+
+            if (localStorage.getItem(backupKey) !== value) {
+                console.warn("[Patico] Backup verification failed");
+                return "failed";
             }
         }
 
         localStorage.setItem(saveKey, value);
+
+        const persisted = localStorage.getItem(saveKey);
+
+        if (
+            persisted !== value ||
+            !desktopScene.validateState(persisted)
+        ) {
+            console.warn("[Patico] Primary snapshot verification failed");
+            return "failed";
+        }
+
+        return "saved";
     } catch (error) {
         console.warn("[Patico] Save unavailable", error);
+        return "failed";
     }
 }
 window.addEventListener("pagehide",saveEcosystem);
@@ -191,6 +231,72 @@ function orderedScreens() {
 // Native pointer coordinates are physical; scene coordinates are monitor-local logical pixels.
 let simulationPaused = false;
 let exitPending = false;
+let shutdownFinalized = false;
+let shutdownPollPending = false;
+
+function finalizeEcosystem(): EcosystemSaveResult {
+    exitPending = true;
+    simulationPaused = true;
+
+    if (heldCharacter !== null) {
+        desktopScene.drop(heldCharacter);
+    }
+
+    heldCharacter = null;
+    pointerCapture = null;
+    accumulator = 0;
+    previousTime = null;
+
+    return saveEcosystem();
+}
+
+async function pollShutdown(): Promise<void> {
+    if (
+        !native ||
+        !leader ||
+        shutdownFinalized ||
+        shutdownPollPending
+    ) {
+        return;
+    }
+
+    shutdownPollPending = true;
+
+    try {
+        const requested = await invoke<boolean>(
+            "shutdown_requested"
+        );
+
+        if (!requested || shutdownFinalized) {
+            return;
+        }
+
+        const result = finalizeEcosystem();
+
+        shutdownFinalized = true;
+
+        try {
+            await invoke("confirm_shutdown_persistence", {
+                result
+            });
+        } catch (error) {
+            shutdownFinalized = false;
+            throw error;
+        }
+
+        console.info(
+            "[Patico] Final persistence:",
+            result
+        );
+    } catch (error) {
+        console.warn(
+            "[Patico] Shutdown coordination unavailable",
+            error
+        );
+    } finally {
+        shutdownPollPending = false;
+    }
+}
 let settingsRoot: HTMLDivElement | null = null;
 let settingsPanel: HTMLDivElement | null = null;
 function mountSettings(): void {
@@ -235,7 +341,6 @@ function mountSettings(): void {
         pause.disabled = true;
         if (heldCharacter !== null) desktopScene.drop(heldCharacter);
         heldCharacter = null;
-        saveEcosystem();
         void invoke("exit_patico").catch(error => {
             exitPending = false;
             exit.disabled = false;
@@ -290,11 +395,12 @@ let pointerDown = true; // Never acquire a button already held at startup.
 let heldCharacter: number | null = null;
 function refreshPointer(now: number): void {
     mountSettings();
-    if (!native || !leader || !restored || pointerPending || now < nextPointerPoll) return;
+    if (exitPending || !native || !leader || !restored || pointerPending || now < nextPointerPoll) return;
     nextPointerPoll = now + 25;
     pointerPending = true;
     const armed = pointerCapture;
     void invoke<[number, number, boolean] | null>("poll_desktop_pointer", { capture: armed }).then(point => {
+        if (exitPending) return;
         if (!point) {
             if (heldCharacter !== null) desktopScene.drop(heldCharacter);
             heldCharacter = null; pointerCapture = null; pointerDown = true;
@@ -319,6 +425,7 @@ function refreshPointer(now: number): void {
         }
         pointerDown = down;
     }).catch(error => {
+        if (exitPending) return;
         if (heldCharacter !== null) desktopScene.drop(heldCharacter);
         heldCharacter = null; pointerCapture = null; pointerDown = true;
         console.warn("[Patico] Pointer unavailable",error);
@@ -328,14 +435,16 @@ function refreshPointer(now: number): void {
 let nextWindowPoll = 0;
 let windowPollPending = false;
 function refreshWindows(now: number): void {
-    if (!native || !leader || windowPollPending || now < nextWindowPoll) return;
+    if (exitPending || !native || !leader || windowPollPending || now < nextWindowPoll) return;
     nextWindowPoll = now + 500;
     windowPollPending = true;
     void platform.getWindows().then(windows => {
+        if (exitPending) return;
         if (desktopWorld.updateWindows(windows)) {
             console.info("[Patico] Visible windows", windows.length);
         }
     }).catch(error => {
+        if (exitPending) return;
         desktopWorld.updateWindows([]);
         console.warn("[Patico] Window geometry unavailable", error);
     }).finally(() => { windowPollPending = false; });
@@ -344,10 +453,11 @@ let nextTopology = 0;
 const OVERLAY_RECOVERY_INTERVAL_MS = 10000;
 let nextOverlayRecovery = 0;
 function refreshTopology(now: number): void {
-    if (!native || !leader || topologyPending || now < nextTopology) return;
+    if (exitPending || !native || !leader || topologyPending || now < nextTopology) return;
     nextTopology = now + 2000;
     topologyPending = true;
     void platform.getScreens().then(async (screens): Promise<void> => {
+        if (exitPending) return;
         const changed = desktopWorld.update(screens);
 
         if (changed) {
@@ -713,4 +823,11 @@ document.addEventListener("visibilitychange", () => {
 
 if (!document.hidden) {
     startDisplayEvents();
+}
+
+
+if (native && leader) {
+    window.setInterval(() => {
+        void pollShutdown();
+    }, 100);
 }

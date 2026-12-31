@@ -270,7 +270,7 @@ async function waitInterior(
 for (const application of applications) {
     test.describe(`${application.name} lifecycle`, () => {
         test.beforeEach(async ({ page }, testInfo) => {
-            if (application.name === "Desktop" &&
+            if (
                 ["preserves rendered pixels while suspended", "resumes without accumulating hidden time"].includes(testInfo.title)) {
                 await page.clock.install();
                 await page.addInitScript(() => { Math.random = () => 0.25; });
@@ -336,7 +336,7 @@ for (const application of applications) {
         test("preserves rendered pixels while suspended", async ({
             page,
         }) => {
-            if (application.name === "Desktop") {
+            if (application.name === "Desktop" || application.name === "Web") {
                 await page.clock.runFor(2300);
                 expect(await readPosition(page)).toBeGreaterThanOrEqual(0);
                 expect(await readPosition(page)).toBeLessThan(80);
@@ -358,7 +358,7 @@ for (const application of applications) {
         test("resumes without accumulating hidden time", async ({
             page,
         }) => {
-            if (application.name === "Desktop") {
+            if (application.name === "Desktop" || application.name === "Web") {
                 await page.clock.runFor(2300);
                 expect(await readPosition(page)).toBeGreaterThanOrEqual(0);
                 expect(await readPosition(page)).toBeLessThan(80);
@@ -370,7 +370,7 @@ for (const application of applications) {
 
             const before = await readPosition(page);
 
-            if (application.name === "Desktop") {
+            if (application.name === "Desktop" || application.name === "Web") {
                 expect(before).toBeGreaterThanOrEqual(0);
                 const frozen = await readPixels(page);
                 const suspended = await readProbe(page);
