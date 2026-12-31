@@ -204,3 +204,183 @@ describe("taskbar physical floor", () => {
         expect(s.frame().actors[0]!.y).toBe(244);
     });
 });
+
+describe("native window discovery routes", () => {
+    const maximized: WindowGeometry = {
+        id: "maximized", bounds: {x:0,y:0,width:800,height:552}, visible:true, focused:true
+    };
+    const reserved = {...a,workArea:{...a.bounds,height:552}};
+    it("creates visible interior routes for a maximized window", () => {
+        const {ledges,climbs} = projectWindows(reserved,[maximized],32);
+        expect(ledges).toHaveLength(1);
+        expect(ledges[0]).toMatchObject({top:64,left:0,right:768});
+        expect(climbs.map(r=>[r.x,r.mount])).toEqual([[0,32],[768,736]]);
+    });
+    it("keeps the maximized rail and routes DPI aware", () => {
+        const doubled: ScreenGeometry = {
+            id:"DPI",bounds:{x:-1600,y:0,width:1600,height:1200},
+            workArea:{x:-1600,y:0,width:1600,height:1104},scaleFactor:2
+        };
+        const w = {...maximized,bounds:{x:-1600,y:0,width:1600,height:1104}};
+        const {ledges,climbs} = projectWindows(doubled,[w],32);
+        expect(ledges[0]).toMatchObject({top:64,left:0,right:768});
+        expect(climbs.map(r=>[r.x,r.mount])).toEqual([[0,32],[768,736]]);
+    });
+    it("rejects routes occluded by foreground windows", () => {
+        const front = {...maximized,id:"front",bounds:{x:0,y:0,width:800,height:552}};
+        const {ledges,climbs}=projectWindows(reserved,[front,maximized],32);
+        expect(ledges.some(l=>l.id==="maximized")).toBe(false);
+        expect(climbs.some(r=>r.ledge.id==="maximized")).toBe(false);
+    });
+    it("autonomously builds and climbs before taking a construction job", () => {
+        const s = new DesktopScene(); s.configure([reserved]);
+        const data = snapshot(s); data.serial=1; data.spawnIn=10;
+        data.actors=[{...actor(1,"human"),screen:"A",x:40}];
+        expect(s.restoreState(JSON.stringify(data))).toBe(true);
+        s.setWindows([maximized]);
+        const person = s.frame().actors[0]!;
+        Object.assign(person,{state:"walk",navCooldown:0,timer:5,targetX:120});
+        s.advance(800,600,0);
+        expect(person.state).toBe("windowApproach");
+        let built=false;
+        for (let i=1;i<=240 && person.state!=="windowRest";i++) {
+            s.advance(800,600,i/10);
+            if(person.state==="ladderBuild") built=true;
+        }
+        expect(built).toBe(true);
+        expect(person.state).toBe("windowRest");
+        expect(person.y).toBe(32);
+        expect(person.x).toBe(32);
+    });
+});
+
+ describe("tree lifecycle", () => {
+    it("grows gradually and keeps population bounded", () => {
+        const s = scene();
+        for(let i=0;i<=40;i++) s.advance(800,600,i/10);
+        const tree=s.frame().trees[0]!;
+        expect(tree.growth).toBeGreaterThan(0); expect(tree.growth).toBeLessThan(1);
+        for(let i=41;i<=1800;i++) s.advance(800,600,i/10);
+        expect(tree.growth).toBe(1);
+        expect(s.frame().trees.length).toBeLessThanOrEqual(8);
+    });
+    it("persists growth and rejects invalid growth transactionally", () => {
+        const s=scene(); for(let i=0;i<=40;i++) s.advance(800,600,i/10);
+        const other=scene(); expect(other.restoreState(s.saveState())).toBe(true);
+        expect(other.frame().trees).toEqual(s.frame().trees);
+        const before=other.saveState(); const data=JSON.parse(before); data.trees[0].growth=2;
+        expect(other.restoreState(JSON.stringify(data))).toBe(false); expect(other.saveState()).toBe(before);
+    });
+    it("removes trees on disconnected displays", () => {
+        const s=scene(); for(let i=0;i<=1000;i++) s.advance(800,600,i/10);
+        s.configure([a]); expect(s.frame().trees.every(t=>t.screen===a.id)).toBe(true);
+    });
+});
+
+describe("tree harvesting", () => {
+    it("approaches, chops, falls and credits wood once", () => {
+        const s=scene(); const data=JSON.parse(s.saveState());
+        data.serial=1; data.spawnIn=10; data.actors=[{...actor(1,"human"),screen:"A",x:80}];
+        data.trees=[{screen:"A",x:120,growth:1}]; data.treeSpawnIn=12;
+        expect(s.restoreState(JSON.stringify(data))).toBe(true);
+        const person=s.frame().actors[0]!; Object.assign(person,{state:"idle",timer:0,activityCooldown:0});
+        s.advance(800,600,0); expect(person.state).toBe("treeApproach");
+        for(let i=1;i<=10;i++) s.advance(800,600,i/10);
+        expect(person.state).toBe("treeChop");
+        for(let i=11;i<=40;i++) s.advance(800,600,i/10);
+        expect(s.frame().trees[0]!.fall).toBeGreaterThanOrEqual(0);
+        for(let i=41;i<=70;i++) s.advance(800,600,i/10);
+        expect(s.frame().trees).toHaveLength(0);
+        expect(snapshot(s).resources.materials).toBe(3);
+    });
+    it("reserves a mature tree for only one worker", () => {
+        const s=scene(); const data=JSON.parse(s.saveState());
+        data.serial=2; data.spawnIn=10; data.actors=[{...actor(1,"human"),screen:"A",x:80},{...actor(2,"human"),screen:"A",x:160}];
+        data.trees=[{screen:"A",x:120,growth:1}]; data.treeSpawnIn=12;
+        expect(s.restoreState(JSON.stringify(data))).toBe(true);
+        for(const person of s.frame().actors) Object.assign(person,{state:"idle",timer:0,activityCooldown:0});
+        s.advance(800,600,0);
+        expect(s.frame().actors.filter(p=>p.state==="treeApproach")).toHaveLength(1);
+    });
+});
+
+ describe("character grab contract", () => {
+    it("holds a character without advancing its autonomous movement", () => {
+        const s=seeded(); const a=s.frame().actors[0]!;
+        expect(s.grab(a.screen,a.x+16,a.y+16)).toBe(a.id);
+        expect(s.drag(a.id,"A",200,100)).toBe(true);
+        const age=a.age; s.advance(800,600,0); s.advance(800,600,0.1);
+        expect(a).toMatchObject({screen:"A",x:184,y:84,state:"held",age});
+        expect(s.drop(a.id)).toBe(true); expect(a.state).toBe("fall");
+    });
+    it("rejects empty space and invalid drag coordinates", () => {
+        const s=seeded(); const a=s.frame().actors[0]!;
+        expect(s.grab("B",0,0)).toBeNull();
+        expect(s.grab(a.screen,a.x+16,a.y+16)).toBe(a.id);
+        expect(s.drag(a.id,"missing",100,100)).toBe(false);
+        expect(s.drag(a.id,"A",NaN,100)).toBe(false);
+        expect(s.grab(a.screen,a.x+16,a.y+16)).toBeNull();
+        expect(s.drop(a.id)).toBe(true); expect(s.drop(a.id)).toBe(false);
+    });
+ });
+
+ describe("manual drop physics", () => {
+    it("falls vertically with acceleration and resumes walking on the floor", () => {
+        const s=seeded(); const p=s.frame().actors[0]!;
+        expect(s.grab(p.screen,p.x+16,p.y+16)).toBe(p.id);
+        expect(s.drag(p.id,"A",200,100)).toBe(true);
+        expect(s.drop(p.id)).toBe(true);
+        s.advance(800,600,0); s.advance(800,600,0.1);
+        const first=p.y; expect(first).toBeGreaterThan(84);
+        s.advance(800,600,0.2); expect(p.y-first).toBeGreaterThan(first-84);
+        expect(p.x).toBe(184);
+        for(let i=3;i<=30 && p.state==="fall";i++) s.advance(800,600,i/10);
+        expect(p.y).toBe(568); expect(p.state).toBe("walk"); expect(p.vy).toBe(0);
+    });
+    it("lands on a window without passing through its top", () => {
+        const s=seeded(); const p=s.frame().actors[0]!;
+        s.setWindows([{id:"drop-platform",bounds:{x:100,y:200,width:400,height:300},visible:true,focused:true}]);
+        expect(s.grab(p.screen,p.x+16,p.y+16)).toBe(p.id);
+        expect(s.drag(p.id,"A",200,100)).toBe(true); expect(s.drop(p.id)).toBe(true);
+        s.advance(800,600,0);
+        for(let i=1;i<=20 && p.state==="fall";i++) s.advance(800,600,i/10);
+        expect(p).toMatchObject({state:"windowRest",support:"drop-platform",y:168,vy:0});
+    });
+ });
+
+describe("desktop population and movement controls", () => {
+    it("accepts expanded capacity and restores existing population after lowering target", () => {
+        const s = scene(); expect(s.setPopulationLimit(24)).toBe(true);
+        const data = snapshot(s); data.serial=12;
+        data.actors=Array.from({length:12},(_,i)=>actor(i+1,"human"));
+        expect(s.restoreState(JSON.stringify(data))).toBe(true);
+        expect(s.setPopulationLimit(8)).toBe(true);
+        const restored=scene(); expect(restored.restoreState(s.saveState())).toBe(true);
+        expect(restored.populationLimit).toBe(8); expect(restored.frame().actors).toHaveLength(12);
+        expect(restored.setPopulationLimit(25)).toBe(false);
+    });
+    it("bounds movement multiplier without changing saved base speeds", () => {
+        const s=seeded(); const before=s.saveState();
+        expect(s.setMovementMultiplier(3)).toBe(true);
+        expect(s.setMovementMultiplier(0)).toBe(false);
+        expect(s.setMovementMultiplier(NaN)).toBe(false);
+        expect(JSON.parse(s.saveState()).actors).toEqual(JSON.parse(before).actors);
+    });
+});
+
+describe("movement settings persistence", () => {
+    it("restores speed and population together", () => {
+        const s=seeded(); s.setPopulationLimit(18); s.setMovementMultiplier(2.4);
+        const restored=scene(); expect(restored.restoreState(s.saveState())).toBe(true);
+        expect(restored.movementSpeed).toBe(2.4); expect(restored.populationLimit).toBe(18);
+    });
+    it("defaults legacy speed and rejects invalid speed transactionally", () => {
+        const s=seeded(); s.setMovementMultiplier(2); const before=s.saveState();
+        for (const value of [0,4,null,"2"]) {
+            const data=JSON.parse(before); data.movementMultiplier=value;
+            expect(s.restoreState(JSON.stringify(data))).toBe(false); expect(s.saveState()).toBe(before);
+        }
+        const legacy=JSON.parse(before); delete legacy.movementMultiplier;
+        expect(s.restoreState(JSON.stringify(legacy))).toBe(true); expect(s.movementSpeed).toBe(1);
+    });
+});

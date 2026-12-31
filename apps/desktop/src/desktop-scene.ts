@@ -4,7 +4,7 @@ import { projectWindows, nearestLedge, landingLedge } from "./window-navigation"
 import type { Ledge, ClimbRoute } from "./window-navigation";
 /* Patico: bounded autonomous companion ecosystem. All coordinates are logical pixels. */
 type Kind = "duck" | "goose" | "duckling" | "ninja" | "samurai" | "robot" | "human";
-type State = "communityApproach" | "communityWork" | "enter" | "walk" | "idle" | "social" | "talk" | "fly" | "land" | "approach" | "work" | "lay" | "hatch" | "leave" | "cross" | "windowApproach" | "ladderBuild" | "climb" | "windowMount" | "windowDescend" | "windowWalk" | "windowRest" | "windowExit" | "windowLand" | "fall";
+type State = "held" | "treeApproach" | "treeChop" | "communityApproach" | "communityWork" | "enter" | "walk" | "idle" | "social" | "talk" | "fly" | "land" | "approach" | "work" | "lay" | "hatch" | "leave" | "cross" | "windowApproach" | "ladderBuild" | "climb" | "windowMount" | "windowDescend" | "windowWalk" | "windowRest" | "windowExit" | "windowLand" | "fall";
 type Edge = "left" | "right" | "bottom";
 type Actor = {
   screen: string; destination: string; id: number; kind: Kind; state: State; x: number; y: number; dir: number;
@@ -26,6 +26,7 @@ type House = {
   mode: "build" | "standing" | "dismantle"; elapsed: number;
   work: number; worker: number; wait: number;
 };
+type Tree = { screen: string; x: number; growth: number; fall?: number; direction?: number };
 type Egg = { screen: string; x: number; elapsed: number; incubation: number };
 const SIZE = 32;
 // A bottom taskbar is a physical platform, not part of the walking surface.
@@ -33,7 +34,6 @@ function floorBottom(screen: ScreenGeometry): number {
   return clamp((screen.workArea.y + screen.workArea.height - screen.bounds.y) / screen.scaleFactor, 0, screen.bounds.height / screen.scaleFactor);
 }
 const MARGIN = 12;
-const MAX_ACTORS = 8;
 const MAX_ADULTS = 6;
 const MAX_DUCKS = 2;
 const MAX_GEESE = 3;
@@ -95,6 +95,10 @@ export class DesktopScene {
     for (const h of this.houses) if (!screens.some(s => s.id === h.screen)) h.screen = first.id;
     if (screens.length > 1 && previous.length <= 1 && this.houses[1]!.stage === 0) this.houses[1]!.screen = screens[1]!.id;
     for (const e of this.eggs) { if (!screens.some(s => s.id === e.screen)) e.screen = first.id; this.select(e.screen); e.x = clamp(e.x, 0, Math.max(0,this.width-12)); }
+    this.trees = this.trees.filter(t => {
+      const m = screens.find(v => v.id === t.screen);
+      return m !== undefined && t.x >= 24 && t.x <= m.bounds.width/m.scaleFactor-24 && floorBottom(m)>=80;
+    });
     this.select(first.id);
   }
   private drawAtmosphere(c: CanvasRenderingContext2D, time: number): void {
@@ -128,11 +132,12 @@ export class DesktopScene {
     }
     c.restore();
   }
-  public frame() { return { actors: this.actors, eggs: this.eggs, houses: this.houses, time: this.lastTime ?? 0 }; }
+  public frame() { return { actors: this.actors, eggs: this.eggs, houses: this.houses, trees: this.trees, time: this.lastTime ?? 0 }; }
   public paintFrame(context: CanvasRenderingContext2D, id: string, frame: ReturnType<DesktopScene["frame"]>, alreadyCleared = false): void {
     this.select(id);
     if (!alreadyCleared) context.clearRect(0,0,this.width,this.height);
     this.drawAtmosphere(context, frame.time);
+    for (const t of frame.trees ?? []) if (t.screen === id) this.drawTree(context,t);
     for (const h of frame.houses) if (h.screen === id) this.drawHouse(context,h,frame.time);
     for (const e of frame.eggs) if (e.screen === id) this.drawEgg(context,e);
     for (const a of frame.actors) if (a.screen === id) this.drawLadder(context,a);
@@ -148,12 +153,64 @@ export class DesktopScene {
       this.drawActor(context,{...a,x:0,y:0},frame.time); context.restore();
     }
   }
+  private trees: Tree[] = [];
+  private treeSpawnIn = 3;
+  private updateTrees(dt: number): void {
+    for (const tree of this.trees) {
+      if (tree.fall !== undefined) {
+        tree.fall += dt;
+        if (tree.fall >= 1.5) this.resources.materials = Math.min(100,this.resources.materials+3);
+      } else tree.growth = Math.min(1, tree.growth + dt / 60);
+    }
+    this.trees = this.trees.filter(t => t.fall === undefined || t.fall < 1.5);
+    this.treeSpawnIn -= dt;
+    if (this.treeSpawnIn > 0) return;
+    this.treeSpawnIn = 12;
+    if (this.trees.length >= 12) return;
+    for (const screen of this.screens) {
+      const width = screen.bounds.width / screen.scaleFactor;
+      if (width < 120 || floorBottom(screen) < 80 || this.trees.filter(t => t.screen === screen.id).length >= 4) continue;
+      for (let x = 24; x <= width - 24; x += 48) {
+        if (this.trees.some(t => t.screen === screen.id && Math.abs(t.x-x)<48)) continue;
+        if (this.houses.some(h => h.screen === screen.id && Math.abs(clamp(width*h.fraction-32,0,Math.max(0,width-64))+32-x)<72)) continue;
+        this.trees.push({screen:screen.id,x,growth:0});
+        return;
+      }
+    }
+  }
+  private seekTree(a: Actor): boolean {
+    if (!isPerson(a.kind) || a.activityCooldown > 0 || a.age + 8 >= a.lifespan) return false;
+    const tree = this.trees.filter(t => t.screen === a.screen && t.growth >= 1 && t.fall === undefined &&
+      !this.actors.some(b => b.id !== a.id && b.screen === t.screen && (b.state === "treeApproach" || b.state === "treeChop") && b.supportX === t.x))
+      .sort((l,r) => Math.abs(l.x-a.x-16)-Math.abs(r.x-a.x-16))[0];
+    if (!tree) return false;
+    a.supportX = tree.x;
+    a.targetX = clamp(tree.x < a.x+16 ? tree.x+5 : tree.x-SIZE-5,0,Math.max(0,this.width-SIZE));
+    a.state = "treeApproach"; a.timer = Math.abs(a.targetX-a.x)/Math.max(1,a.speed)+5;
+    return true;
+  }
+  private drawTree(c: CanvasRenderingContext2D, tree: Tree): void {
+    const x = Math.round(tree.x), y = Math.floor(this.floor());
+    const h = 4 + Math.floor(tree.growth * 38);
+    const w = 3 + Math.floor(tree.growth * 13);
+    c.save();
+    if (tree.fall !== undefined) {
+      c.translate(x,y); c.rotate((tree.direction ?? 1)*Math.PI/2*Math.min(1,tree.fall/1.2)**2); c.translate(-x,-y);
+    }
+    c.fillStyle = "#805333";
+    c.fillRect(x-1,y-h,3,h);
+    c.fillStyle = "#397b45";
+    c.fillRect(x-w,y-h-w,w*2+1,w+3);
+    c.fillStyle = "#69a957";
+    c.fillRect(x-Math.floor(w/2),y-h-w-3,w,Math.max(3,w));
+    c.restore();
+  }
   private accumulatedTime = 0;
   public saveState(): string {
-    return JSON.stringify({version:1, elapsed:this.accumulatedTime, serial:this.serial,
+    return JSON.stringify({version:1, populationTarget:this.populationTarget, populationCapacity:this.populationCapacity, movementMultiplier:this.movementMultiplier, elapsed:this.accumulatedTime, serial:this.serial,
       spawnIn:this.spawnIn, nextBuilding:this.nextBuilding, resources:this.resources,
       actors:this.actors.map(a=>({...a,support:"",supportX:0,supportY:0,destination:""})),
-      eggs:this.eggs,houses:this.houses});
+      eggs:this.eggs,houses:this.houses,trees:this.trees,treeSpawnIn:this.treeSpawnIn});
   }
   public validateState(text: string): boolean {
     return this.restoreState(text, false);
@@ -162,10 +219,14 @@ export class DesktopScene {
   public restoreState(text: string, commit = true): boolean {
     if (!this.screens.length || text.length > 65536) return false;
     try {
-      const s = JSON.parse(text) as {version:number;elapsed:number;serial:number;spawnIn:number;nextBuilding:number;resources:{grain:number;food:number;tools:number;materials:number};actors:Actor[];eggs:Egg[];houses:House[]};
+      const s = JSON.parse(text) as {version:number;populationTarget?:number;populationCapacity?:number;movementMultiplier?:number;elapsed:number;serial:number;spawnIn:number;nextBuilding:number;resources:{grain:number;food:number;tools:number;materials:number};actors:Actor[];eggs:Egg[];houses:House[];trees?:Tree[];treeSpawnIn?:number};
       const num = (v:unknown, min=0, max=1e9): v is number => typeof v === "number" && Number.isFinite(v) && v>=min && v<=max;
       const integer = (v:unknown,min=0,max=1e9): boolean => num(v,min,max) && Number.isInteger(v);
-      if (s.version!==1 || !num(s.elapsed,0,1e12) || !integer(s.serial) || !num(s.spawnIn,0,10) || !integer(s.nextBuilding,2) || !Array.isArray(s.actors) || !Array.isArray(s.eggs) || !Array.isArray(s.houses) || s.houses.length!==2 || s.actors.length+s.eggs.length>MAX_ACTORS || s.eggs.length>MAX_DUCKLINGS) return false;
+      const capacity = s.populationCapacity ?? 8, target = s.populationTarget ?? 8;
+      const multiplier = s.movementMultiplier === undefined ? 1 : s.movementMultiplier;
+      if (!Number.isFinite(multiplier) || multiplier < 1 || multiplier > 3) return false;
+      if (!integer(capacity,8,24) || !integer(target,8,capacity)) return false;
+      if (s.version!==1 || !num(s.elapsed,0,1e12) || !integer(s.serial) || !num(s.spawnIn,0,10) || !integer(s.nextBuilding,2) || !Array.isArray(s.actors) || !Array.isArray(s.eggs) || !Array.isArray(s.houses) || s.houses.length!==2 || s.actors.length+s.eggs.length>capacity || s.eggs.length>MAX_DUCKLINGS) return false;
       if (!s.resources || ![s.resources.grain,s.resources.food,s.resources.tools,s.resources.materials].every(v=>num(v,0,100))) return false;
       const ids = new Set<number>();
       const screen = (id:string) => this.screens.find(v=>v.id===id) ?? this.screens[0]!;
@@ -201,8 +262,8 @@ export class DesktopScene {
 
       if (ducks > MAX_DUCKS ||
           geese > MAX_GEESE ||
-          people > MAX_PEOPLE ||
-          adults > MAX_ADULTS ||
+          people > MAX_PEOPLE + capacity - 8 ||
+          adults > MAX_ADULTS + capacity - 8 ||
           offspring > MAX_DUCKLINGS) return false;
       const houses:House[]=[];
       for (const h of s.houses) {
@@ -225,13 +286,38 @@ export class DesktopScene {
         const m=screen(e.screen);
         eggs.push({screen:m.id,x:clamp(e.x,0,Math.max(0,m.bounds.width/m.scaleFactor-12)),elapsed:e.elapsed,incubation:e.incubation});
       }
+      const trees:Tree[] = [];
+      const treeSpawnIn = s.treeSpawnIn === undefined ? 3 : s.treeSpawnIn;
+      if (!num(treeSpawnIn,0,12) || (s.trees !== undefined && (!Array.isArray(s.trees) || s.trees.length>12))) return false;
+      for (const t of s.trees ?? []) {
+        if (!t || typeof t.screen !== "string" || !num(t.x,24,1e6) || !num(t.growth,0,1)) return false;
+        const m = this.screens.find(v=>v.id===t.screen);
+        if (!m || t.x>m.bounds.width/m.scaleFactor-24 || floorBottom(m)<80) continue;
+        if (trees.filter(v=>v.screen===t.screen).length>=4 || trees.some(v=>v.screen===t.screen && Math.abs(v.x-t.x)<48)) return false;
+        if (t.fall !== undefined && (!num(t.fall,0,1.5) || t.growth !== 1 || (t.direction !== -1 && t.direction !== 1))) return false;
+        trees.push({screen:t.screen,x:t.x,growth:t.growth,...(t.fall === undefined ? {} : {fall:t.fall,direction:t.direction ?? 1})});
+      }
       if (!commit) return true;
+      this.trees=trees; this.treeSpawnIn=treeSpawnIn;
 
       this.actors=actors; this.houses=houses; this.eggs=eggs;
       this.resources={grain:s.resources.grain,food:s.resources.food,tools:s.resources.tools,materials:s.resources.materials};
-      this.serial=s.serial; this.spawnIn=s.spawnIn; this.nextBuilding=s.nextBuilding; this.accumulatedTime=s.elapsed;
+      this.movementMultiplier=multiplier; this.populationCapacity=capacity; this.populationTarget=target; this.serial=s.serial; this.spawnIn=s.spawnIn; this.nextBuilding=s.nextBuilding; this.accumulatedTime=s.elapsed;
       return true;
     } catch { return false; }
+  }
+  private populationTarget = 8;
+  private populationCapacity = 8;
+  private movementMultiplier = 1;
+  public get movementSpeed(): number { return this.movementMultiplier; }
+  public get populationLimit(): number { return this.populationTarget; }
+  public setPopulationLimit(value: number): boolean {
+    if (!Number.isInteger(value) || value < 8 || value > 24) return false;
+    this.populationTarget = value; this.populationCapacity = Math.max(this.populationCapacity,value); return true;
+  }
+  public setMovementMultiplier(value: number): boolean {
+    if (!Number.isFinite(value) || value < 1 || value > 3) return false;
+    this.movementMultiplier = value; return true;
   }
   private resources = { grain: 0, food: 0, tools: 0, materials: 0 };
   private width = 1;
@@ -334,7 +420,7 @@ export class DesktopScene {
     }
   }
   private spawn(): void {
-    if (this.occupied() >= MAX_ACTORS || this.adults() >= MAX_ADULTS) return;
+    if (this.occupied() >= this.populationTarget || this.adults() >= MAX_ADULTS + this.populationTarget - 8) return;
     let people = 0;
     for (const a of this.actors) {
       if (isPerson(a.kind)) people++;
@@ -351,7 +437,7 @@ export class DesktopScene {
       const choices: Kind[] = [];
       if (ducks < MAX_DUCKS) choices.push("duck");
       if (geese < MAX_GEESE) choices.push("goose", "goose");
-      if (people < MAX_PEOPLE) choices.push(choose(personKinds, "human"));
+      if (people < MAX_PEOPLE + this.populationTarget - 8) choices.push(choose(personKinds, "human"));
       if (!choices.length) return;
       kind = choose(choices, "human");
     }
@@ -373,6 +459,7 @@ export class DesktopScene {
     this.actors.push(a);
   }
   private move(a: Actor, x: number, y: number, speed: number, dt: number): boolean {
+    speed *= this.movementMultiplier;
     const dx = x - a.x, dy = y - a.y, distance = Math.hypot(dx, dy);
     if (Math.abs(dx) > 0.2) a.dir = dx >= 0 ? 1 : -1;
     if (distance <= speed * dt || distance < 0.001) { a.x = x; a.y = y; return true; }
@@ -464,7 +551,7 @@ export class DesktopScene {
     else if (h.kind === "workshop") { if (r.materials > 0) { r.materials--; r.tools = Math.min(12,r.tools+1); } else r.materials = Math.min(12,r.materials+2); }
     else if (h.kind === "medieval") r.materials = Math.min(12,r.materials+1);
     else if (h.kind === "stable" && r.food > 0) r.food--;
-    else if (h.kind === "coop" && a.kind === "duck" && !a.laid && this.babyCount()<MAX_DUCKLINGS && this.occupied()<MAX_ACTORS) {
+    else if (h.kind === "coop" && a.kind === "duck" && !a.laid && this.babyCount()<MAX_DUCKLINGS && this.occupied()<this.populationTarget) {
       this.eggs.push({screen:a.screen,x:a.x+10,elapsed:0,incubation:rand(12,20)}); a.laid=true;
     }
     this.releaseHouse(a); a.activityCooldown=rand(8,15); this.walk(a);
@@ -494,6 +581,7 @@ export class DesktopScene {
     a.state = "windowRest"; a.timer = rand(1.5,4);
   }
   private fall(a: Actor): void {
+    this.manualDrops.delete(a.id);
     delete a.ladder;
     a.state = "fall"; a.vy = 0;
     a.x = clamp(a.x,0,Math.max(0,this.width-SIZE));
@@ -503,22 +591,34 @@ export class DesktopScene {
     const feet = a.y+SIZE;
     let route: ClimbRoute | undefined;
     let bestDistance = Infinity;
-    const reach = Math.min(520,this.width*0.65);
+    const onGround = a.y >= this.ground()-1;
+    // Reserve one ascent per display. Other people remain available for
+    // farming, building and social activities.
+    if (onGround && this.actors.some(p => p !== a && p.screen === a.screen &&
+        ["windowApproach","ladderBuild","climb","windowMount"].includes(p.state))) return false;
 
     for (const candidate of this.routes(a)) {
       const distance = Math.abs(candidate.x-a.x);
 
+      const walkSeconds = distance/Math.max(1,a.speed);
+      const climbSeconds = (feet-candidate.ledge.top)/Math.max(44,a.speed*1.5);
+      const required = walkSeconds + climbSeconds + 10;
       if (!(candidate.ledge.id !== a.support &&
             candidate.ledge.top < feet-12 &&
-            (a.y >= this.ground()-1 || candidate.ledge.bottom >= feet-56) &&
-            distance <= reach)) continue;
+            (onGround || candidate.ledge.bottom >= feet-56) &&
+            required < a.lifespan-a.age)) continue;
 
-      if (!route || distance < bestDistance) {
+      if (!onGround) {
+        const here = nearestLedge(this.ledges(a),a.support,a.x);
+        if (!here || candidate.x < here.left || candidate.x > here.right) continue;
+      }
+
+      if (!route || required < bestDistance) {
         route = candidate;
-        bestDistance = distance;
+        bestDistance = required;
       }
     }
-    if (!route) { a.navCooldown = rand(4,8); return false; }
+    if (!route) { a.navCooldown = rand(2,4); return false; }
     // Elevated transfers are only attempted from a physically adjacent ledge.
     if (a.support) {
       const here = nearestLedge(this.ledges(a),a.support,a.x);
@@ -557,14 +657,17 @@ export class DesktopScene {
     const maxX = Math.max(0,this.width-SIZE);
     if (a.state === "fall") {
       const oldFeet = a.y+SIZE;
-      a.x = clamp(a.x+a.dir*Math.min(23,a.speed*0.6)*dt,0,maxX);
+      const manual = this.manualDrops.has(a.id);
+      if (!manual) a.x = clamp(a.x+a.dir*Math.min(23,a.speed*0.6)*dt,0,maxX);
       a.vy = Math.min(360,a.vy+320*dt);
       const nextY = Math.min(this.ground(),a.y+a.vy*dt);
       const landed = a.age < a.lifespan && landingLedge(this.ledges(a),a.x,oldFeet,nextY+SIZE,a.support);
-      if (landed) this.onLedge(a,landed);
+      if (landed) { this.manualDrops.delete(a.id); this.onLedge(a,landed); }
       else if (nextY >= this.ground()) {
         a.y = this.ground(); this.resetNavigation(a);
+        this.manualDrops.delete(a.id);
         if (a.age >= a.lifespan) this.depart(a);
+        else if (manual) this.walk(a);
         else { a.state = "idle"; a.timer = rand(1,3); }
       } else a.y = nextY;
       return true;
@@ -682,7 +785,33 @@ export class DesktopScene {
     }
     return true;
   }
+  // Input coordinates are monitor-local logical pixels.
+  private readonly manualDrops = new Set<number>();
+  public grab(screen: string, x: number, y: number): number | null {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || this.actors.some(a => a.state === "held")) return null;
+    const a = [...this.actors].reverse().find(a => a.screen === screen && a.state !== "leave" && x >= a.x && x < a.x+SIZE && y >= a.y && y < a.y+SIZE);
+    if (!a) return null;
+    this.releaseHouse(a); this.resetNavigation(a);
+    a.partnerId = 0; a.destination = ""; a.state = "held"; a.moving = false;
+    return a.id;
+  }
+  public drag(id: number, screen: string, x: number, y: number): boolean {
+    const a = this.actors.find(a => a.id === id && a.state === "held");
+    if (!a || !this.screens.some(s => s.id === screen) || !Number.isFinite(x) || !Number.isFinite(y)) return false;
+    this.select(screen); a.screen = screen;
+    a.x = clamp(x-SIZE/2,0,Math.max(0,this.width-SIZE));
+    a.y = clamp(y-SIZE/2,0,this.ground());
+    return true;
+  }
+  public drop(id: number): boolean {
+    const a = this.actors.find(a => a.id === id && a.state === "held");
+    if (!a) return false;
+    this.select(a.screen); this.resetNavigation(a); this.fall(a);
+    this.manualDrops.add(a.id);
+    return true;
+  }
   private updateActor(a: Actor, dt: number): boolean {
+    if (a.state === "held") return true;
     a.age += dt;
     a.timer -= dt;
     a.activityCooldown = Math.max(0,a.activityCooldown-dt);
@@ -698,7 +827,7 @@ export class DesktopScene {
           a.kind = "duck"; a.growth = 0; a.age = 0; a.lifespan = rand(75, 150);
           a.speed = this.speed("duck"); a.layAt = rand(12, 23);
         }
-      } else if (a.age > 28 && this.duckCount() < MAX_DUCKS && this.adults() < MAX_ADULTS) a.growth = 0.001;
+      } else if (a.age > 28 && this.duckCount() < MAX_DUCKS && this.adults() < MAX_ADULTS + this.populationTarget - 8) a.growth = 0.001;
     }
     if (a.state === "leave") return !this.leave(a, dt);
     if (a.age >= a.lifespan && a.state !== "enter" && a.state !== "hatch" && a.state !== "lay") {
@@ -725,13 +854,15 @@ export class DesktopScene {
         break;
       case "walk":
         if (a.kind === "duck" && !a.laid && a.age > a.layAt && this.babyCount() < MAX_DUCKLINGS &&
-            this.occupied() < MAX_ACTORS && this.safeForEgg(a)) {
+            this.occupied() < this.populationTarget && this.safeForEgg(a)) {
           a.state = "lay"; a.timer = 2; break;
         }
+        if (this.seekTree(a)) break;
+        // Navigation must get a decision before autonomous jobs claim the actor.
+        if (isPerson(a.kind) && this.chooseClimb(a)) break;
         if (this.seekWork(a) || this.seekCommunity(a)) break;
         if (this.move(a, a.targetX, this.ground(), a.speed, dt) || a.timer <= 0) {
-          if (isPerson(a.kind) && Math.random()<0.58 && this.chooseClimb(a)) { /* explore window */ }
-          else if (canFly(a.kind) && (a.kind === "goose" || a.laid || a.age > 40 || this.occupied() >= MAX_ACTORS || this.babyCount() >= MAX_DUCKLINGS) && a.age > 5 && Math.random() < 0.46) this.takeOff(a);
+          if (canFly(a.kind) && (a.kind === "goose" || a.laid || a.age > 40 || this.occupied() >= this.populationTarget || this.babyCount() >= MAX_DUCKLINGS) && a.age > 5 && Math.random() < 0.46) this.takeOff(a);
           else if (Math.random() < 0.50 && this.converse(a)) { /* paired pause */ }
           else if (Math.random() < 0.60) {
             a.state = "idle"; a.timer = rand(1.5, 4.5);
@@ -744,13 +875,27 @@ export class DesktopScene {
         break;
       case "idle":
         if (a.timer <= 0) {
+          if (this.seekTree(a)) break;
+          if (isPerson(a.kind) && this.chooseClimb(a)) break;
           if (!this.seekWork(a)) {
-            if (isPerson(a.kind) && this.chooseClimb(a)) { /* explore window */ }
-            else if (canFly(a.kind) && (a.kind === "goose" || a.laid || a.age > 40 || this.occupied() >= MAX_ACTORS || this.babyCount() >= MAX_DUCKLINGS) && Math.random() < 0.45) this.takeOff(a);
+            if (canFly(a.kind) && (a.kind === "goose" || a.laid || a.age > 40 || this.occupied() >= this.populationTarget || this.babyCount() >= MAX_DUCKLINGS) && Math.random() < 0.45) this.takeOff(a);
             else this.walk(a);
           }
         }
         break;
+      case "treeApproach":
+      case "treeChop": {
+        const tree = this.trees.find(t => t.screen === a.screen && t.x === a.supportX && t.growth >= 1 && t.fall === undefined);
+        if (!tree) { this.walk(a); break; }
+        if (a.state === "treeApproach") {
+          if (this.move(a,a.targetX,this.ground(),a.speed,dt)) {
+            a.state = "treeChop"; a.timer = 3; a.dir = tree.x >= a.x+16 ? 1 : -1;
+          } else if (a.timer <= 0) this.walk(a);
+        } else if (a.timer <= 0) {
+          tree.fall = 0; tree.direction = a.dir; a.activityCooldown = 12; this.walk(a);
+        }
+        break;
+      }
       case "social": {
         const b = this.actors.find(p => p.id === a.partnerId && p.state === "social");
         if (!b || a.timer <= 0) { a.socialCooldown = 10; this.walk(a); break; }
@@ -1016,7 +1161,7 @@ export class DesktopScene {
         r(8, 18 + bob, 10, 6, shade); r(9, 18 + bob, 8, 3, body);
       }
     } else {
-      const tool = a.kind === "human" ? (["shovel", "hoe", "hammer", "water"] as const)[(a.id - 1) % 4] : a.kind === "robot" ? "wrench" : a.kind === "samurai" ? "sword" : "kunai";
+      const tool = a.state === "treeChop" || a.state === "treeApproach" ? "axe" : a.kind === "human" ? (["shovel", "hoe", "hammer", "water"] as const)[(a.id - 1) % 4] : a.kind === "robot" ? "wrench" : a.kind === "samurai" ? "sword" : "kunai";
       const stowed = a.state === "ladderBuild" || a.state === "climb" || a.state === "windowDescend" || a.state === "windowMount" || a.state === "fall" || a.state === "work" || a.state === "communityWork";
       const suit = a.kind === "ninja" ? "#333b52" : a.kind === "samurai" ? "#9d423e" : a.kind === "robot" ? "#819ca7" : "#517da9";
       const dark = a.kind === "robot" ? "#425c68" : "#263542";
@@ -1056,7 +1201,11 @@ export class DesktopScene {
       const tx = stowed ? 3 : 27 + Math.round(step / 2);
       const ty = (stowed ? 10 : 16) + bob;
       const metal = "#c4d1d6", wood = "#95633c";
-      if (tool === "shovel") {
+      if (tool === "axe") {
+        const raised = a.state === "treeChop" && Math.floor(t*5)%2 === 0;
+        const ay = raised ? 5 : 19;
+        r(26,ay,3,12,wood); r(25,ay-2,8,5,metal); r(30,ay-3,3,7,"#788c97");
+      } else if (tool === "shovel") {
         r(tx, ty - 5, 2, 15, wood); r(tx - 2, ty - 7, 6, 2, wood);
         r(tx - 2, ty + 8, 6, 5, metal); r(tx - 1, ty + 13, 4, 2, "#788c97");
       } else if (tool === "hoe") {
@@ -1104,7 +1253,8 @@ export class DesktopScene {
       if (a.state !== "fly" && a.state !== "land" && a.state !== "windowLand" && a.state !== "fall") a.strideDistance += distance;
       return keep;
     });
-    this.updateHouses(dt); this.updateEggs(dt);
+    for (const id of this.manualDrops) if (!this.actors.some(a => a.id === id && a.state === "fall")) this.manualDrops.delete(id);
+    this.updateHouses(dt); this.updateEggs(dt); this.updateTrees(dt);
   }
 
   public paint(context: CanvasRenderingContext2D, alreadyCleared = false): void {
@@ -1113,6 +1263,7 @@ export class DesktopScene {
     context.imageSmoothingEnabled = false;
     if (!alreadyCleared) context.clearRect(0, 0, this.width, this.height);
     this.drawAtmosphere(context, now);
+    for (const t of this.trees) if (t.screen === this.activeScreen) this.drawTree(context,t);
     for (const h of this.houses) this.drawHouse(context, h, now);
     for (const e of this.eggs) this.drawEgg(context, e);
     for (const a of this.actors) this.drawLadder(context,a);

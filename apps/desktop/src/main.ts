@@ -188,6 +188,143 @@ function orderedScreens() {
     return orderedScreensCache;
 }
 
+// Native pointer coordinates are physical; scene coordinates are monitor-local logical pixels.
+let simulationPaused = false;
+let exitPending = false;
+let settingsRoot: HTMLDivElement | null = null;
+let settingsPanel: HTMLDivElement | null = null;
+function mountSettings(): void {
+    if (!native || !leader || settingsRoot) return;
+    const root = document.createElement("div");
+    root.id = "patico-settings";
+    root.style.cssText = "position:fixed;right:12px;top:12px;z-index:10000;pointer-events:auto;font:13px system-ui;color:#f2f4f8;display:flex;flex-direction:column;align-items:flex-end;gap:8px;";
+    const gear = document.createElement("button");
+    gear.type = "button";
+    gear.textContent = "⚙";
+    gear.setAttribute("aria-label", "Configuración de Patico");
+    gear.setAttribute("aria-expanded", "false");
+    gear.style.cssText = "width:34px;height:34px;border:1px solid #697582;border-radius:8px;background:#252b33;color:white;font-size:22px;cursor:pointer;";
+    const panel = document.createElement("div");
+    panel.style.cssText = "display:none;width:250px;max-width:calc(100vw - 24px);max-height:calc(100vh - 70px);overflow:auto;box-sizing:border-box;background:#252b33;border:1px solid #697582;border-radius:10px;padding:14px;box-shadow:0 4px 16px #0006;";
+    panel.setAttribute("role", "region");
+    panel.setAttribute("aria-label", "Configuración del ecosistema");
+    panel.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><strong>PATICO</strong><button type="button" id="patico-panel-close" aria-label="Cerrar panel">×</button></div><p>Configuración del ecosistema</p><p id="patico-simulation-status">Simulación activa</p><button type="button" id="patico-pause">Pausar</button><hr><label for="patico-population">Población máxima</label><input id="patico-population" type="range" min="8" max="24" value="8" style="width:100%"><label for="patico-speed">Velocidad</label><input id="patico-speed" type="range" min="1" max="3" step="0.1" value="1" style="width:100%"><hr><button type="button" id="patico-exit">Cerrar Patico</button>`;
+    const show = (visible: boolean): void => {
+        panel.style.display = visible ? "block" : "none";
+        gear.setAttribute("aria-expanded", String(visible));
+    };
+    gear.addEventListener("click", () => show(panel.style.display === "none"));
+    panel.querySelector("#patico-panel-close")?.addEventListener("click", () => show(false));
+    const pause = panel.querySelector<HTMLButtonElement>("#patico-pause")!;
+    const exit = panel.querySelector<HTMLButtonElement>("#patico-exit")!;
+    const status = panel.querySelector<HTMLElement>("#patico-simulation-status")!;
+    pause.addEventListener("click", () => {
+        if (exitPending) return;
+        simulationPaused = !simulationPaused;
+        if (heldCharacter !== null) desktopScene.drop(heldCharacter);
+        heldCharacter = null;
+        previousTime = null;
+        accumulator = 0;
+        pause.textContent = simulationPaused ? "Reanudar" : "Pausar";
+        status.textContent = simulationPaused ? "Simulación pausada" : "Simulación activa";
+    });
+    exit.addEventListener("click", () => {
+        if (exitPending) return;
+        exitPending = true;
+        exit.disabled = true;
+        pause.disabled = true;
+        if (heldCharacter !== null) desktopScene.drop(heldCharacter);
+        heldCharacter = null;
+        saveEcosystem();
+        void invoke("exit_patico").catch(error => {
+            exitPending = false;
+            exit.disabled = false;
+            pause.disabled = false;
+            status.textContent = "No se pudo cerrar Patico";
+            console.warn("[Patico] Exit failed", error);
+        });
+    });
+    const population = panel.querySelector<HTMLInputElement>("#patico-population")!;
+    const speed = panel.querySelector<HTMLInputElement>("#patico-speed")!;
+    const populationLabel = panel.querySelector<HTMLLabelElement>('label[for="patico-population"]')!;
+    const speedLabel = panel.querySelector<HTMLLabelElement>('label[for="patico-speed"]')!;
+    const syncPopulation = (): void => {
+        speed.value = String(desktopScene.movementSpeed);
+        speedLabel.textContent = `Velocidad: ${Number(speed.value).toFixed(1)}×`;
+        population.value = String(desktopScene.populationLimit);
+        populationLabel.textContent = `Población objetivo: ${population.value}`;
+    };
+    population.addEventListener("input", () => {
+        if (exitPending) return;
+        desktopScene.setPopulationLimit(Number(population.value));
+        syncPopulation();
+        saveEcosystem();
+    });
+    speed.addEventListener("input", () => {
+        if (exitPending) return;
+        desktopScene.setMovementMultiplier(Number(speed.value));
+        speedLabel.textContent = `Velocidad: ${Number(speed.value).toFixed(1)}×`;
+        saveEcosystem();
+    });
+    gear.addEventListener("click", syncPopulation);
+    syncPopulation();
+    root.append(gear, panel);
+    document.body.append(root);
+    settingsRoot = root;
+    settingsPanel = panel;
+}
+function settingsHit(x: number, y: number): boolean {
+    if (!settingsRoot) return false;
+    const contains = (element: Element): boolean => {
+        const r = element.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+    };
+    const gear = settingsRoot.firstElementChild;
+    return (!!gear && contains(gear)) || (!!settingsPanel && contains(settingsPanel));
+}
+
+let pointerPending = false;
+let nextPointerPoll = 0;
+let pointerCapture: string | null = null;
+let pointerDown = true; // Never acquire a button already held at startup.
+let heldCharacter: number | null = null;
+function refreshPointer(now: number): void {
+    mountSettings();
+    if (!native || !leader || !restored || pointerPending || now < nextPointerPoll) return;
+    nextPointerPoll = now + 25;
+    pointerPending = true;
+    const armed = pointerCapture;
+    void invoke<[number, number, boolean] | null>("poll_desktop_pointer", { capture: armed }).then(point => {
+        if (!point) {
+            if (heldCharacter !== null) desktopScene.drop(heldCharacter);
+            heldCharacter = null; pointerCapture = null; pointerDown = true;
+            return;
+        }
+        const [px, py, down] = point;
+        const screens = orderedScreens();
+        const index = screens.findIndex(s => px >= s.bounds.x && px < s.bounds.x+s.bounds.width && py >= s.bounds.y && py < s.bounds.y+s.bounds.height);
+        const screen = screens[index];
+        const target = index === 0 ? "main" : `overlay-${index}`;
+        if (screen) {
+            const x = (px-screen.bounds.x)/screen.scaleFactor;
+            const y = (py-screen.bounds.y)/screen.scaleFactor;
+            const overSettings = index === 0 && settingsHit(x,y);
+            if (!simulationPaused && !exitPending && !overSettings && down && !pointerDown && armed === target) heldCharacter = desktopScene.grab(screen.id,x,y);
+            if (heldCharacter !== null) desktopScene.drag(heldCharacter,screen.id,x,y);
+            const hit = desktopScene.frame().actors.some(a => a.screen === screen.id && a.state !== "leave" && x >= a.x && x < a.x+32 && y >= a.y && y < a.y+32);
+            pointerCapture = heldCharacter !== null || overSettings || (!simulationPaused && !exitPending && !down && hit) ? target : null;
+        } else { pointerCapture = null; }
+        if (!down && heldCharacter !== null) {
+            desktopScene.drop(heldCharacter); heldCharacter = null;
+        }
+        pointerDown = down;
+    }).catch(error => {
+        if (heldCharacter !== null) desktopScene.drop(heldCharacter);
+        heldCharacter = null; pointerCapture = null; pointerDown = true;
+        console.warn("[Patico] Pointer unavailable",error);
+    }).finally(() => { pointerPending = false; });
+}
+
 let nextWindowPoll = 0;
 let windowPollPending = false;
 function refreshWindows(now: number): void {
@@ -376,7 +513,7 @@ function tick(now: number): void {
     );
 
     previousTime = now;
-    accumulator += delta;
+    accumulator = simulationPaused || exitPending ? 0 : accumulator + delta;
 
     let steps = 0;
 
@@ -400,6 +537,7 @@ function tick(now: number): void {
 
     refreshTopology(now);
     refreshWindows(now);
+    refreshPointer(now);
 
     if (now >= nextRenderAt) {
         if (nextRenderAt === 0 || now - nextRenderAt >= RENDER_INTERVAL_MS) {

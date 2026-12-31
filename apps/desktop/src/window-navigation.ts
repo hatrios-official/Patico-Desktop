@@ -22,6 +22,8 @@ function overlaps(a: Rect, b: Rect): boolean {
 export function projectWindows(screen: ScreenGeometry, windows: readonly WindowGeometry[], size: number) {
   const scale = screen.scaleFactor;
   const width = screen.bounds.width / scale, height = screen.bounds.height / scale;
+  const floor = Math.max(0, Math.min(height,
+    (screen.workArea.y + screen.workArea.height - screen.bounds.y) / scale));
   const rects = windows.filter(w => w.visible).map(w => ({
     id: w.id,
     left: (w.bounds.x - screen.bounds.x) / scale,
@@ -33,14 +35,18 @@ export function projectWindows(screen: ScreenGeometry, windows: readonly WindowG
   const ledges: Ledge[] = [];
   const climbs: ClimbRoute[] = [];
   for (const [index, r] of rects.entries()) {
-    if (r.top < size || r.top > height - size || r.bottom - r.top < size) continue;
+    // A maximized window has no usable space above its frame. In that
+    // case model a visible upper interior rail, not an off-screen roof.
+    const interiorRail = r.top < size;
+    const top = interiorRail ? Math.max(0,r.top) + size*2 : r.top;
+    if (top > floor-size || r.bottom-top < size) continue;
     const lo = Math.max(0,r.left), hi = Math.min(width,r.right);
     if (hi-lo < size) continue;
     const front = rects.slice(0,index);
     // Remove foreground intersections with the sprite's standing area and the top edge.
     let intervals = [{left:lo, right:hi}];
     for (const f of front) {
-      if (f.bottom <= r.top-size || f.top >= r.top+1) continue;
+      if (f.bottom <= top-size || f.top >= top+1) continue;
       const next: typeof intervals = [];
       for (const s of intervals) {
         if (f.right <= s.left || f.left >= s.right) next.push(s);
@@ -53,16 +59,19 @@ export function projectWindows(screen: ScreenGeometry, windows: readonly WindowG
     }
     for (const s of intervals) {
       if (s.right-s.left < size) continue;
-      const ledge: Ledge = {id:r.id,left:s.left,right:s.right-size,top:r.top,bottom:r.bottom,windowLeft:r.left,windowRight:r.right};
+      const ledge: Ledge = {id:r.id,left:s.left,right:s.right-size,top,bottom:r.bottom,windowLeft:r.left,windowRight:r.right};
       ledges.push(ledge);
       for (const side of [-1,1] as const) {
-        if (side === -1 ? s.left !== r.left : s.right !== r.right) continue;
-        // Maintain contact with the exterior edge; leave room for the entire sprite.
-        const x = side === -1 ? r.left-size : r.right;
-        if (x < 0 || x+size > width) continue;
-        const path = {left:x,right:x+size,top:r.top-size,bottom:height};
+        // Do not build a route at a boundary created by a foreground occluder.
+        if (side === -1 ? s.left !== lo : s.right !== hi) continue;
+        const exterior = side === -1 ? r.left-size : r.right;
+        const inside = interiorRail || exterior < 0 || exterior+size > width;
+        if (inside && s.right-s.left < size*2) continue;
+        const x = inside ? (side === -1 ? ledge.left : ledge.right) : exterior;
+        const mount = inside ? x-side*size : (side === -1 ? ledge.left : ledge.right);
+        const path = {left:x,right:x+size,top:top-size,bottom:floor};
         if (front.some(f => overlaps(path,f))) continue;
-        climbs.push({ledge,side,x,mount:side === -1 ? ledge.left : ledge.right});
+        climbs.push({ledge,side,x,mount});
       }
     }
   }

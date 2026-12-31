@@ -225,6 +225,15 @@ fn start_overlay_recovery(app: tauri::AppHandle) {
                         if !matches!(window.is_visible(), Ok(true)) {
                             continue;
                         }
+                        let stale = POINTER_HEARTBEAT
+                            .lock()
+                            .map(|last| {
+                                last.is_none_or(|t| t.elapsed() > Duration::from_millis(500))
+                            })
+                            .unwrap_or(true);
+                        if stale {
+                            let _ = window.set_ignore_cursor_events(true);
+                        }
                         if let Ok(hwnd) = window.hwnd() {
                             let result = unsafe {
                                 SetWindowPos(
@@ -259,12 +268,70 @@ fn start_overlay_recovery(app: tauri::AppHandle) {
     });
 }
 
+// Selective pointer capture is controlled exclusively by the simulation leader.
+#[cfg(target_os = "windows")]
+static POINTER_HEARTBEAT: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+#[tauri::command]
+async fn poll_desktop_pointer(
+    window: tauri::WebviewWindow,
+    capture: Option<String>,
+) -> Result<Option<(i32, i32, bool)>, String> {
+    if window.label() != "main" {
+        return Err("Only main may control pointer capture".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetCursorPos(point: *mut Point) -> i32;
+            fn GetAsyncKeyState(key: i32) -> i16;
+        }
+        let mut point = Point { x: 0, y: 0 };
+        let valid = unsafe { GetCursorPos(&mut point) } != 0;
+        *POINTER_HEARTBEAT.lock().map_err(|e| e.to_string())? = Some(std::time::Instant::now());
+        for (label, overlay) in window.app_handle().webview_windows() {
+            if label == "main" || label.starts_with("overlay-") {
+                overlay
+                    .set_ignore_cursor_events(!valid || capture.as_deref() != Some(label.as_str()))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if !valid {
+            return Ok(None);
+        }
+        Ok(Some((point.x, point.y, unsafe { GetAsyncKeyState(1) } < 0)))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = capture;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+fn exit_patico(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only main may exit Patico".into());
+    }
+    window.app_handle().exit(0);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             sync_overlays,
-            read_desktop_windows
+            read_desktop_windows,
+            poll_desktop_pointer,
+            exit_patico
         ])
         .setup(|app| {
             reconcile(app.handle())?;
